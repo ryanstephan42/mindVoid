@@ -1,0 +1,17 @@
+[Unit]
+Description=MindVoid approval-gated thought worker
+After=network-online.target mindvoid-api.service
+Wants=network-online.target mindvoid-api.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/r/.local/share/mindvoid/releases/0.3.0/backend
+EnvironmentFile=/home/r/.local/share/mindvoid/worker.env
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/r/.local/share/mindvoid/releases/0.3.0/.venv/bin/python processing_worker.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

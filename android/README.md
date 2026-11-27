@@ -1,0 +1,188 @@
+# mindVoid for Android
+
+Native Kotlin / Jetpack Compose client, Android 8+ (API 26). The **floating Void
+is the home screen**, not an inbox or task dashboard: white thought bubbles drift
+gently in a dark starfield at their persisted map coordinates.
+There is no WebView. Offline capture, movement, editing, search, action glow,
+conflict resolution, export, encrypted login and WorkManager sync remain available.
+
+## Being in the Void
+
+Drag empty space to pan, pinch with two fingers to zoom, and drag an unlocked
+thought to move it. Tap a thought to read/edit it; **Keep** returns to the Void.
+Use the bottom **What's on your mind?** bar and **Drop** to capture directly into
+the current view, without requiring a title, folder or menu. Captures and completed
+drags commit locally before any network request.
+
+The small home icon brings thoughts into view; search finds a thought and jumps
+back to its location. Connection, sync details and export live behind the small
+three-dot control. Titles, needs-action glow and removal are under **More** when
+editing a thought. Sync problems have a visible attention link without turning
+normal capture into a status dashboard. Existing links and saved drawings are
+shown read-only; drawing/link creation and editing remain in the web app.
+Locked thoughts stay in place but can still have their text edited.
+
+## Build and install
+
+Use Android Studio with JDK 17, Android SDK platform 35 and build tools 35.0.0,
+or install those SDK packages with `sdkmanager`. Set `ANDROID_HOME` to your SDK
+directory (or let Android Studio create `local.properties`).
+
+```bash
+cd android
+./gradlew testDebugUnitTest lintDebug assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Alternatively transfer `app-debug.apk` to your phone, open it, and allow installation
+from that trusted source. The debug APK is development-signed, not a Play Store
+release. CI uploads it as `mindvoid-debug-apk` after a successful Android job.
+Uninstalling or clearing app data destroys unsynced captures: export first.
+Keep the same signing key for upgrades; debug keys from different build machines
+can require uninstalling. A distributable release needs your own signing key:
+build/sign the `release` variant in Android Studio. Release prohibits cleartext HTTP.
+
+## Deploy the server update first
+
+1. Back up the SQLite database while the backend is stopped.
+2. Deploy this backend version to the existing server, preserving its SQLite volume
+   and setting `MINDVOID_PASSWORD` and a stable `MINDVOID_SECRET`.
+   For Compose: `docker compose -f docker-compose.prod.yml up -d --build`.
+3. Put the API behind HTTPS with a certificate trusted by Android; use your existing
+   reverse proxy or VPN plus HTTPS. Do not expose the unlocked backend to the internet.
+   No certificate-validation bypass is provided.
+4. From the phone, open the reachable API's `/auth/status` and check routing.
+   Open **More > Connection** and enter the API **base URL**:
+   `https://void.example.com/api` if your proxy strips `/api`, or
+   `https://void.example.com:8000` only if that port really serves HTTPS.
+   The app appends `/auth/status`, `/auth/login` and `/sync/...`.
+   `localhost` on a phone means the phone, not your server.
+5. Enter the shared server password and tap **Connect / sign in**.
+   The app checks the sync protocol before saving the connection.
+
+The current Compose/nginx setup supplies HTTP, **not TLS**. HTTPS termination is
+a required deployment change for password-protected phone access. Ensure the
+reverse proxy routes `/api/sync/snapshot` and `/api/sync/operations` to the backend
+and allows capture bodies up to at least 10,000 characters. Android does not use CORS.
+Debug builds can use HTTP **only with an unlocked development server**, e.g.
+`http://10.0.2.2:8000` in an emulator or a LAN IP on a phone. The app never sends
+a password over HTTP, even in debug builds.
+
+The password is never saved; only the bearer token is encrypted using an
+Android Keystore AES-GCM key in app-private storage. Android backup is disabled
+so a copied token/database cannot be silently restored onto another installation.
+Token expiry or a server password/signing-key change appears in sync status;
+sign in again with the same URL. **Remove saved login** removes the token, not
+offline captures. On an unlocked server, removing a token does not disable public
+sync; enable the server lock for meaningful authentication.
+
+## Offline and reconciliation behavior
+
+Tap **Drop** or **Keep** to durably commit a thought before any network request.
+The app schedules sync on capture, launch and **Sync now**, with a 15-minute periodic
+fallback. Android schedules background work opportunistically; reconnecting
+does not guarantee immediate execution. Opening the app/tapping Sync now requests
+another run. Force-stopping the app prevents background work until it is reopened.
+Conflicted thoughts retain their local copy and an amber outline. Pending removals
+and the full connection/auth/protocol status are accessible in **Sync details**;
+actual sync errors also show an attention link on the Void. An error never clears
+the outbox. Pan/zoom is saved locally, while completed thought moves join the same
+durable retry/reconciliation path as text edits.
+
+Each outbound operation is saved with an immutable UUID and payload before sending.
+Edits made during a pending request remain local and become a subsequent operation
+only after acknowledgement. Accepted operations and their receipts commit in one
+SQLite server transaction. If a response is lost, replay returns the same receipt
+without creating another thought or repeating an update/delete. Receipts are
+replayed **before** importing a server snapshot, so an unacknowledged create is
+not imported as a second local row.
+
+Update/delete compares a fingerprint of the complete server thought and its links.
+Changes from the web app (including map/lock/group metadata and new links) produce
+a conflict instead of a blind overwrite. **Keep phone** retries the local change
+against the displayed remote revision; **Use server** explicitly discards the local
+edit or pending deletion. A deleted remote thought can be recreated by keeping the
+phone copy. If legacy SQLite reuses a deleted thought's numeric ID, its different
+creation timestamp identifies it as a replacement: keeping the phone copy creates
+a separate thought rather than overwriting the replacement.
+Another concurrent change can conflict again. Resolving a delete in
+favor of the phone also removes that thought's links, just like the web app.
+
+Android sends title, content and needs-action fields, plus a pair of coordinates
+only when creating a spatial capture or deliberately moving a thought. Text-only
+edits do not reset a position. Grouping, lock, size and creation/last-seen metadata
+remain untouched. If a server locks a thought while it is being moved offline,
+conflict resolution explicitly lets you keep the text while restoring the locked
+server position. Full thought bases, links and drawings are cached/exported, but
+the drawing/link cache is never written back.
+Full snapshots reconcile remote deletions; dirty local copies are not discarded.
+This deliberately small protocol favors correctness over incremental-sync scale.
+
+The void is bound to one normalized URL and server database identity. It cannot
+silently switch servers or upload local items into a replacement database.
+To move servers or recover a reset database, use **Export**, preserve the old
+database/receipts, and reconcile manually before clearing app data. The JSON export
+contains local copies, server bases, conflicts, map data and pending operation UUIDs,
+but no password/token. Treat the exported thought data as private. Import is not
+implemented in this first version.
+
+### Server persistence and compatibility
+
+Existing React routes remain unchanged. Startup adds only `sync_identity` and
+`sync_receipts` and `processing_jobs` tables, alongside the existing `last_seen_at` migration.
+`GET /sync/snapshot` returns protocol 1, a persistent server identity, complete
+thoughts with revisions, links and drawings. `POST /sync/operations` accepts
+create/update/delete thought operations and requires the same bearer authentication
+as the web routes. A stale revision returns HTTP 409 with the remote copy (or null
+if deleted). Reusing a UUID with a different payload is rejected.
+The snapshot advertises the additive `thought_positions` capability; deploy this
+backend update to sync movement. Against an older capture-only server, spatial
+operations remain queued with an explicit update-required error instead of losing
+their coordinates. Old client operations/receipts still replay after the upgrade,
+and existing Android installations upgrade without clearing their local database.
+
+Native sync currently requires SQLite. **Retain receipts indefinitely**, together
+with the database identity: do not prune them, or retry safety is lost. Restoring
+an older backup that omits newer receipts is not safe for automatic retries.
+After such a restore, stop sync, rotate the database's sync identity with a deliberate
+administrative migration, and reconcile exports before allowing clients to reconnect.
+Normal server restarts retain identity/receipts and need no reconciliation.
+
+## Suggested family actions (0.3.0)
+
+With server processing enabled, new captures are considered by the owner's
+authenticated server Copilot CLI. Open **More > Suggested family actions** to
+review the source and exact proposed task. Approve or dismiss there; no approval
+dialog interrupts capture. Reflections need not produce a task. Approval requires
+an unchanged, fully synced local thought and the exact server proposal revision.
+Offline decisions are not queued; refresh after reconnecting. Sync errors do not
+discard captured thoughts or the previous proposal cache.
+
+Only approved proposals can create a family task. A date is not a notification
+promise. Failed processing needs server attention. An uncertain delivery may
+already have created a task: check the task board; the worker will not blindly
+retry. See the root README for worker setup and recovery. Upgrading the APK keeps
+the Void and existing local data; retain the same signing key and use `adb install -r`.
+
+## Validation
+
+```bash
+cd backend && pytest
+cd ../android && ./gradlew testDebugUnitTest lintDebug assembleDebug
+```
+
+Backend tests cover receipt replay, conflicts, deletion, map preservation,
+authentication, and additive migration. Native Robolectric/MockWebServer tests
+exercise the actual SQLite outbox across reopen, edits/deletes during unacknowledged
+creates, conflict resolution, server identity changes, and reconnect after an
+accepted create's response is lost. These do not substitute for a real phone test.
+
+For a device smoke test: capture/edit/move several thoughts in airplane mode, force
+close and reopen, verify persistence, reconnect, tap Sync, and verify exactly one
+server row per capture and identical final coordinates. Pan/zoom and use home/search
+to verify spatial navigation without turning the Void into a list.
+Edit or move a synced thought on the web while the phone is offline,
+then edit it on the phone and reconnect: resolve the conflict and inspect both
+copies. Also delete offline and confirm server links are removed but drawings remain.
+Use the APK/build outcome reported with this change to distinguish completed
+validation from tooling/device/deployment checks that were unavailable.

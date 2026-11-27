@@ -35,6 +35,72 @@ Traditional note-taking apps often force a hierarchical or linear structure. **m
 
 ## 🛠️ Technology Stack
 
+### Native Android (the floating Void)
+
+The Kotlin / Jetpack Compose Android app opens into the floating spatial Void:
+thoughts at their saved coordinates, touch pan/zoom, drag-to-move, and a quiet
+"What's on your mind?" capture bar. Thoughts are saved offline first and synced
+in the background. Search jumps back into the Void rather than replacing it with
+a list. Existing links and drawings are shown read-only; full drawing-tool editing
+remains in the web app. Positions, group/lock metadata and content are preserved.
+See [Android build, install, server connection and sync instructions](android/README.md).
+Deploy the additive backend update before connecting the app.
+
+Optional server processing considers every newly captured thought through the
+owner's installed, authenticated Copilot CLI, without tools. Concrete family
+tasks/reminders become proposals; reflections do not become forced tasks.
+**Nothing is written to the family task board without explicit approval of the
+exact current proposal.** Android exposes review under More > Suggested family
+actions, preserving the floating Void. Calendar, budget and GitHub integrations
+remain future scope. Copilot usage consumes the owner's allowance; coverage and
+future quota availability are not guaranteed.
+
+### Approval-gated family tasks
+
+Install the backend dependencies on the server, configure the same SQLite URL
+for API and worker, and run `python processing_worker.py` alongside Uvicorn.
+The worker must run as the account with the authenticated Copilot CLI on its
+PATH. Do not install a new paid-model integration. `--once` performs at most one
+eligible job and is useful for controlled diagnostics.
+
+Set `MINDVOID_PROCESSING_ENABLED=1` on both processes, with `MINDVOID_PASSWORD`
+and a stable `MINDVOID_SECRET`. Set `TASKBOARD_BASE_URL` and either a private
+`TASKBOARD_TOKEN_FILE`, or an approved account's `TASKBOARD_USERNAME` and
+`TASKBOARD_PASSWORD` on the worker. Credentials require HTTPS, except literal
+server loopback. Store credentials in owner-only files; never commit them.
+The existing task-board contract is `/api/users/login` and `/api/tasks`.
+This repository preserves the existing web frontend alongside the native app.
+
+New captures queue atomically with their sync receipt; receipt replay cannot
+queue duplicates. Existing thoughts are not bulk processed. Semantic edits to
+participating thoughts invalidate old proposals and reconsider the new revision;
+movement does not. Deletion blocks pending actions. Review shows the exact task
+payload and source. Approval binds both source revision and proposal hash.
+Tasks have no invented assignee or recurrence and default FAMILY/MEDIUM.
+A due date does **not** promise a scheduled notification.
+
+Classifier failures and pre-send authentication/configuration failures retry
+with capped backoff, stopping after five attempts with a visible failed state.
+Operators should fix the cause before resetting a failed job to `queued`
+(classification) or `approved` (if `approved_at` exists), clearing attempts and
+lease fields in a backed-up, stopped-worker database. Do not change approval
+hashes or source revisions to bypass a stale proposal.
+
+The deployed task API has no idempotency-key support. Dispatch therefore records
+`sending` before its single POST. A lost/invalid response or interrupted delivery
+becomes `uncertain` and is **never automatically replayed**. Verify the board
+manually before any recovery; a task might already exist. This intentionally
+prefers no duplicate tasks over guaranteed automatic delivery. A SQLite write
+lock spans the final revision check and POST (up to 20 seconds), so concurrent
+sync can temporarily retry rather than race a thought edit against dispatch.
+Keep the processing audit table, sync identity and receipts with database backups.
+
+Deploy into a separate release directory; back up legacy SQLite while its writers
+are stopped and operate on a preserved copy. Add the new tables on that copy.
+Expose only the authenticated API through the approved HTTPS ingress. Rollback
+must preserve any new data/receipts: do not replace an active database with an
+older backup and let clients blindly retry.
+
 ### Frontend
 - **React 19:** Modern UI components and state management.
 - **React Flow:** High-performance graph-based visualization for the "Void".

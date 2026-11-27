@@ -6,13 +6,14 @@ import json
 import logging
 import os
 import secrets
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 from sqlalchemy import (
     Boolean,
     Column,
@@ -21,6 +22,7 @@ from sqlalchemy import (
     ForeignKey,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     create_engine,
     event,
@@ -203,6 +205,41 @@ class DrawingModel(Base):
     color = Column(String, default="#64748b")
     stroke_width = Column(Float, default=2.0)
     created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+class SyncIdentityModel(Base):
+    __tablename__ = "sync_identity"
+
+    id = Column(Integer, primary_key=True)
+    value = Column(String(36), nullable=False)
+
+
+class SyncReceiptModel(Base):
+    __tablename__ = "sync_receipts"
+
+    operation_id = Column(String(36), primary_key=True)
+    request_hash = Column(String(64), nullable=False)
+    response = Column(Text, nullable=False)
+
+
+class ProcessingJobModel(Base):
+    __tablename__ = "processing_jobs"
+    __table_args__ = (UniqueConstraint("thought_id", "source_revision"),)
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    thought_id = Column(Integer, nullable=False, index=True)
+    source_revision = Column(String(64), nullable=False)
+    status = Column(String(20), nullable=False, default="queued")
+    proposal = Column(Text, nullable=True)
+    proposal_hash = Column(String(64), nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    available_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
+    lease_until = Column(DateTime, nullable=True)
+    lease_token = Column(String(36), nullable=True)
+    error = Column(String(500), nullable=True)
+    external_id = Column(String(100), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
 
 
 def ensure_schema(db_engine):
@@ -426,6 +463,8 @@ def escape_like(value: str) -> str:
 def create_thought(thought: ThoughtBase, db: Session = Depends(get_db)):
     db_thought = ThoughtModel(**thought.model_dump())
     db.add(db_thought)
+    db.flush()
+    queue_thought(db_thought, db, new=True)
     db.commit()
     db.refresh(db_thought)
     return db_thought
@@ -524,6 +563,8 @@ def update_thought(thought_id: int, thought_update: ThoughtUpdate, db: Session =
     for key, value in update_data.items():
         setattr(db_thought, key, value)
 
+    db.flush()
+    queue_thought(db_thought, db)
     db.commit()
     db.refresh(db_thought)
     return db_thought
@@ -539,6 +580,7 @@ def delete_thought(thought_id: int, db: Session = Depends(get_db)):
         (LinkModel.source_id == thought_id) | (LinkModel.target_id == thought_id)
     ).delete()
 
+    invalidate_processing(thought_id, db)
     db.delete(db_thought)
     db.commit()
     return {"message": "Thought deleted successfully"}
@@ -630,3 +672,266 @@ def delete_drawing(drawing_id: int, db: Session = Depends(get_db)):
     db.delete(db_drawing)
     db.commit()
     return {"message": "Drawing deleted successfully"}
+
+
+class CaptureFields(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=10000)
+    title: Optional[str] = Field(default=None, max_length=200)
+    needs_action: bool = False
+    x_pos: Optional[float] = Field(default=None, allow_inf_nan=False)
+    y_pos: Optional[float] = Field(default=None, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def position_requires_both_coordinates(self):
+        if (self.x_pos is None) != (self.y_pos is None):
+            raise ValueError("Position requires both x_pos and y_pos")
+        return self
+
+    def writable_values(self):
+        values = self.model_dump()
+        if self.x_pos is None:
+            values.pop("x_pos")
+            values.pop("y_pos")
+        return values
+
+    @field_validator("content")
+    @classmethod
+    def not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("content must not be empty")
+        return value
+
+
+class SyncOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation_id: uuid.UUID
+    server_id: uuid.UUID
+    kind: Literal["create", "update", "delete"]
+    thought_id: Optional[int] = Field(default=None, gt=0)
+    base_revision: Optional[str] = Field(default=None, min_length=64, max_length=64)
+    fields: Optional[CaptureFields] = None
+
+
+def begin_sync(db: Session):
+    # Serialize comparison, mutation and receipt with legacy SQLite writers too.
+    if db.bind.dialect.name != "sqlite":
+        raise HTTPException(status_code=503, detail="Native sync currently requires SQLite")
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    identity = db.get(SyncIdentityModel, 1)
+    if identity is None:
+        identity = SyncIdentityModel(id=1, value=str(uuid.uuid4()))
+        db.add(identity)
+        db.flush()
+    return identity.value
+
+
+def canonical_json(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sync_thought(thought: ThoughtModel, db: Session) -> dict:
+    data = Thought.model_validate(thought).model_dump(mode="json")
+    links = [
+        [link.id, link.source_id, link.target_id]
+        for link in db.query(LinkModel).filter(
+            (LinkModel.source_id == thought.id) | (LinkModel.target_id == thought.id)
+        ).order_by(LinkModel.id).all()
+    ]
+    data["revision"] = hashlib.sha256(canonical_json([data, links]).encode()).hexdigest()
+    return data
+
+
+@app.get("/sync/snapshot", dependencies=[Depends(require_auth)])
+def sync_snapshot(db: Session = Depends(get_db)):
+    server_id = begin_sync(db)
+    result = {
+        "protocol": 1,
+        "capabilities": ["thought_positions"] + (["thought_proposals"] if processing_enabled() else []),
+        "server_id": server_id,
+        "thoughts": [sync_thought(thought, db) for thought in db.query(ThoughtModel).all()],
+        "links": [Link.model_validate(link).model_dump() for link in db.query(LinkModel).all()],
+        "drawings": [
+            Drawing.model_validate(drawing).model_dump(mode="json")
+            for drawing in db.query(DrawingModel).all()
+        ],
+    }
+    db.commit()
+    return result
+
+
+@app.post("/sync/operations", dependencies=[Depends(require_auth)])
+def sync_operation(operation: SyncOperation, db: Session = Depends(get_db)):
+    server_id = begin_sync(db)
+    if str(operation.server_id) != server_id:
+        raise HTTPException(status_code=409, detail={"code": "server_changed"})
+    normalized = operation.model_dump(mode="json")
+    if operation.fields is not None:
+        # Preserve hashes of v1 receipts: newly optional coordinates must not
+        # appear as null defaults when replaying an older client's operation.
+        normalized["fields"] = operation.fields.writable_values()
+    request_hash = hashlib.sha256(canonical_json(normalized).encode()).hexdigest()
+    receipt = db.get(SyncReceiptModel, str(operation.operation_id))
+    if receipt is not None:
+        if receipt.request_hash != request_hash:
+            raise HTTPException(status_code=409, detail={"code": "operation_id_reused"})
+        result = json.loads(receipt.response)
+        db.commit()
+        return result
+
+    if operation.kind == "create":
+        if operation.thought_id is not None or operation.base_revision is not None or operation.fields is None:
+            raise HTTPException(status_code=422, detail="Create requires fields and no thought_id/base_revision")
+        thought = ThoughtModel(**operation.fields.writable_values())
+        db.add(thought)
+        db.flush()
+        queue_thought(thought, db, new=True)
+        result = {"thought": sync_thought(thought, db)}
+    else:
+        if operation.thought_id is None or operation.base_revision is None:
+            raise HTTPException(status_code=422, detail="Update/delete requires thought_id and base_revision")
+        if (operation.kind == "update") != (operation.fields is not None):
+            raise HTTPException(status_code=422, detail="Only update requires fields")
+        thought = db.get(ThoughtModel, operation.thought_id)
+        remote = sync_thought(thought, db) if thought is not None else None
+        if remote is None or remote["revision"] != operation.base_revision:
+            raise HTTPException(status_code=409, detail={"code": "conflict", "remote": remote})
+        if operation.kind == "delete":
+            db.query(LinkModel).filter(
+                (LinkModel.source_id == thought.id) | (LinkModel.target_id == thought.id)
+            ).delete()
+            invalidate_processing(thought.id, db)
+            db.delete(thought)
+            db.flush()
+            queue_thought(thought, db)
+            result = {"thought": None}
+        else:
+            values = operation.fields.writable_values()
+            if thought.is_locked and "x_pos" in values:
+                raise HTTPException(status_code=423, detail="Thought position is locked")
+            for key, value in values.items():
+                setattr(thought, key, value)
+            db.flush()
+            result = {"thought": sync_thought(thought, db)}
+    db.add(SyncReceiptModel(
+        operation_id=str(operation.operation_id),
+        request_hash=request_hash,
+        response=canonical_json(result),
+    ))
+    db.commit()
+    return result
+
+
+def processing_enabled() -> bool:
+    return os.getenv("MINDVOID_PROCESSING_ENABLED", "0") == "1"
+
+
+def processing_revision(thought: ThoughtModel) -> str:
+    data = Thought.model_validate(thought).model_dump(mode="json")
+    # Spatial movement and resurfacing do not alter the task being considered.
+    fields = {key: data[key] for key in ("id", "created_at", "title", "content", "needs_action")}
+    return hashlib.sha256(canonical_json(fields).encode()).hexdigest()
+
+
+def invalidate_processing(thought_id: int, db: Session, current_revision: Optional[str] = None):
+    query = db.query(ProcessingJobModel).filter(
+        ProcessingJobModel.thought_id == thought_id,
+        ProcessingJobModel.status.in_(["queued", "classifying", "proposed", "approved", "preparing", "failed"]),
+    )
+    if current_revision is not None:
+        query = query.filter(ProcessingJobModel.source_revision != current_revision)
+    query.update({"status": "stale", "lease_token": None, "lease_until": None}, synchronize_session=False)
+
+
+def queue_thought(thought: ThoughtModel, db: Session, *, new: bool = False):
+    revision = processing_revision(thought)
+    existing = db.query(ProcessingJobModel).filter(ProcessingJobModel.thought_id == thought.id).first()
+    invalidate_processing(thought.id, db, revision)
+    if not processing_enabled() or (not new and existing is None):
+        return
+    if db.query(ProcessingJobModel).filter_by(thought_id=thought.id, source_revision=revision).first() is None:
+        db.add(ProcessingJobModel(thought_id=thought.id, source_revision=revision))
+
+
+def current_processing_thought(job: ProcessingJobModel, db: Session):
+    thought = db.get(ThoughtModel, job.thought_id)
+    if thought is None or processing_revision(thought) != job.source_revision:
+        return None
+    return thought
+
+
+def proposal_view(job: ProcessingJobModel, db: Session):
+    thought = current_processing_thought(job, db)
+    return {
+        "id": job.id, "thought_id": job.thought_id, "source_revision": job.source_revision,
+        "status": job.status, "proposal_hash": job.proposal_hash,
+        "proposal": json.loads(job.proposal) if job.proposal else None,
+        "task": family_task_payload(json.loads(job.proposal)) if job.proposal else None,
+        "source": {
+            "title": thought.title, "content": thought.content, "needs_action": thought.needs_action,
+            "created_at": Thought.model_validate(thought).model_dump(mode="json")["created_at"],
+        } if thought else None,
+        "error": job.error, "external_id": job.external_id,
+    }
+
+
+def family_task_payload(proposal: dict):
+    if proposal["kind"] != "family_task":
+        return None
+    return {
+        "title": proposal["title"], "description": proposal["description"],
+        "type": "FAMILY", "priority": "MEDIUM", "dueDate": proposal["due_at"],
+        "isRepeating": False,
+    }
+
+
+class ProposalDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_revision: str = Field(min_length=64, max_length=64)
+    proposal_hash: str = Field(min_length=64, max_length=64)
+
+
+@app.get("/processing/proposals", dependencies=[Depends(require_auth)])
+def list_proposals(db: Session = Depends(get_db)):
+    jobs = db.query(ProcessingJobModel).filter(
+        ProcessingJobModel.status.notin_(["stale", "dismissed", "none"])
+    ).order_by(ProcessingJobModel.created_at.desc()).limit(100).all()
+    return {"proposals": [proposal_view(job, db) for job in jobs], "enabled": processing_enabled()}
+
+
+def decide_proposal(job_id: str, decision: ProposalDecision, db: Session, approve: bool):
+    if not processing_enabled() or not is_auth_required():
+        raise HTTPException(status_code=503, detail="Proposal decisions require enabled processing and server authentication")
+    begin_sync(db)
+    job = db.get(ProcessingJobModel, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Proposal not found")
+    if (job.source_revision != decision.source_revision or job.proposal_hash != decision.proposal_hash
+            or current_processing_thought(job, db) is None):
+        raise HTTPException(status_code=409, detail="Thought or proposal changed; refresh before deciding")
+    desired = "approved" if approve else "dismissed"
+    if job.status == desired or (approve and job.status in ("preparing", "sending", "done", "uncertain")):
+        result = proposal_view(job, db)
+        db.commit()
+        return result
+    if job.status != "proposed":
+        raise HTTPException(status_code=409, detail="Proposal is no longer awaiting approval")
+    job.status = desired
+    if approve:
+        job.approved_at = utc_now().replace(tzinfo=None)
+        job.available_at = job.approved_at
+    result = proposal_view(job, db)
+    db.commit()
+    return result
+
+
+@app.post("/processing/proposals/{job_id}/approve", dependencies=[Depends(require_auth)])
+def approve_proposal(job_id: str, decision: ProposalDecision, db: Session = Depends(get_db)):
+    return decide_proposal(job_id, decision, db, True)
+
+
+@app.post("/processing/proposals/{job_id}/dismiss", dependencies=[Depends(require_auth)])
+def dismiss_proposal(job_id: str, decision: ProposalDecision, db: Session = Depends(get_db)):
+    return decide_proposal(job_id, decision, db, False)
