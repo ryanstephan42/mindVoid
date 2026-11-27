@@ -61,7 +61,10 @@ def proposals(client):
 
 
 def decision(proposal):
-    return {key: proposal[key] for key in ("source_revision", "proposal_hash")}
+    result = {key: proposal[key] for key in ("source_revision", "proposal_hash")}
+    if proposal.get("action") and proposal["action"]["kind"] != "family_task":
+        result["kind"] = proposal["action"]["kind"]
+    return result
 
 
 def test_real_api_round_trip_requires_exact_approval_before_dispatch(flow):
@@ -276,6 +279,9 @@ def test_scheduled_notice_recovers_lost_response_with_same_transaction_and_sessi
     create(client)
     worker.run_once()
     suggested = proposals(client)[0]
+    legacy = {key: suggested[key] for key in ("source_revision", "proposal_hash")}
+    assert client.post(f"/processing/proposals/{suggested['id']}/approve", json=legacy).status_code == 409
+    assert matrix.calls == 0
     assert client.post(f"/processing/proposals/{suggested['id']}/approve",
                        json=decision(suggested)).status_code == 200
     worker.run_once()

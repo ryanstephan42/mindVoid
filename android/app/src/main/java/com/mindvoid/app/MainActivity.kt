@@ -335,6 +335,9 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
                             }
                             val payload = JSONObject().put("source_revision", decision.getString("source_revision"))
                                 .put("proposal_hash", decision.opt("proposal_hash") ?: JSONObject.NULL)
+                            if (operation == "approve") {
+                                decision.optJSONObject("action")?.let { payload.put("kind", it.getString("kind")) }
+                            }
                             reference?.let { payload.put("reference", it) }
                             api.request("/processing/proposals/${decision.getString("id")}/$operation", payload)
                         }

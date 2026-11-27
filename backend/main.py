@@ -964,6 +964,7 @@ class ProposalDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_revision: str = Field(min_length=64, max_length=64)
     proposal_hash: str = Field(min_length=64, max_length=64)
+    kind: Optional[str] = Field(default=None, min_length=3, max_length=40)
 
 
 @app.get("/processing/proposals", dependencies=[Depends(require_auth)])
@@ -1002,6 +1003,10 @@ def decide_proposal(job_id: str, decision: ProposalDecision, db: Session, approv
             or current_processing_thought(job, db) is None):
         raise HTTPException(status_code=409, detail="Thought or proposal changed; refresh before deciding")
     proposal = json.loads(job.proposal) if job.proposal else None
+    if approve and proposal is not None:
+        kind = proposal["kind"]
+        if decision.kind != kind and (kind != "family_task" or decision.kind is not None):
+            raise HTTPException(409, detail="Update the review client to acknowledge this action kind before approving")
     if proposal and proposal.get("destination"):
         from action_proposals import configuration, destination, ProposalInvalid
         try:

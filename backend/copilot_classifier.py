@@ -111,7 +111,7 @@ def classify_thought(title, content, *, executable="copilot", timeout=90):
             "For none/family_task do not add details. Choose at most one concrete action; "
             "if required date, amount, category or intent is missing, return none explaining what is missing. "
             f"Allowed issue repositories: {json.dumps(config.get('github_issue', {}).get('repositories', []))}. "
-            f"Allowed expense categories: {json.dumps(config.get('budget_entry', {}).get('categories', []))}. "
+            f"Allowed expense categories: {json.dumps([name for name in config.get('budget_entry', {}).get('categories', []) if name.lower() != 'uncategorized'])}. "
             "Use the configured timezone for local dates/times, including explicit relative dates, "
             "but never invent a time, duration, expense amount or category. "
         )

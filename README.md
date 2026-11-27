@@ -104,6 +104,9 @@ The public destination (including calendar recipients, ledger URL, repository or
 Matrix room) is part of the proposal hash. Changing it invalidates an old approval.
 Only explicitly configured kinds are available; missing intent, time, duration,
 amount or category does not become an invented action.
+New action kinds require a review client that explicitly acknowledges their
+kind. Older family-task-only clients cannot approve an expense, event, issue or
+notification without displaying the corresponding review.
 
 Nextcloud receives an identical CalDAV event in each approved family calendar,
 using a deterministic UID and conditional PUT. Partial calendar delivery is

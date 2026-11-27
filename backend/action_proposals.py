@@ -121,7 +121,7 @@ def bind_destination(proposal, config):
         return proposal
     result = dict(proposal, destination=destination(proposal, config))
     if result["kind"] == "budget_entry":
-        allowed = {name.lower(): name for name in config["budget_entry"]["categories"] if name != "Uncategorized"}
+        allowed = {name.lower(): name for name in config["budget_entry"]["categories"] if name.lower() != "uncategorized"}
         category = result["details"]["category"].lower()
         if category not in allowed:
             raise ProposalInvalid("Expense category is not an explicit configured category")

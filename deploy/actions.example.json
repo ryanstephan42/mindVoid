@@ -23,7 +23,7 @@
     "token_file": "/home/r/.local/share/mindvoid/github-token"
   },
   "reminder": {
-    "url": "http://127.0.0.1:8008",
+    "url": "http://127.0.0.1:8081",
     "room_id": "!SET_EXISTING_INBOX:example.invalid",
     "user_id": "@SET_EXISTING_BOT:example.invalid",
     "token_file": "/home/r/.local/share/mindvoid/matrix-token"
