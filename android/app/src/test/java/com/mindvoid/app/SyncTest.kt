@@ -52,6 +52,42 @@ class SyncTest {
         }
     }
 
+    @Test
+    fun incompleteActionCannotReplaceSavedReviewOrCrashItsRenderer() {
+        store().use { db ->
+            val valid = JSONObject().put("proposals", JSONArray())
+            db.saveProposals(valid)
+            val bad = JSONObject().put("id", "test-action").put("thought_id", 7)
+                .put("source_revision", "a".repeat(64)).put("status", "proposed")
+                .put("action", JSONObject().put("kind", "calendar_event")
+                    .put("title", "Synthetic event").put("description", "Test"))
+            assertThrows(org.json.JSONException::class.java) {
+                db.saveProposals(JSONObject().put("proposals", JSONArray().put(bad)))
+            }
+            assertEquals(valid.toString(), db.metadata("proposals"))
+        }
+    }
+
+    @Test
+    fun syncFetchesWorkerAttentionWithoutLosingCapturedData() {
+        val server = MockWebServer()
+        val map = snapshot(remote()).put("capabilities", JSONArray()
+            .put("thought_positions").put("thought_proposals").put("action_proposals"))
+        server.enqueue(MockResponse().setBody(map.toString()))
+        server.enqueue(MockResponse().setBody(map.toString()))
+        server.enqueue(MockResponse().setBody(JSONObject().put("proposals", JSONArray()).toString()))
+        server.enqueue(MockResponse().setBody(JSONObject().put("worker", JSONObject()
+            .put("status", "failed").put("recent", true).put("error", "Server attention needed")).toString()))
+        server.start()
+        try {
+            store().use { db ->
+                assertTrue(SyncEngine(db, Api(Connection(server.url("/").toString().trimEnd('/'), null))).run())
+                assertEquals("Server", db.list().single().local.getString("content"))
+                assertEquals("failed", JSONObject(db.metadata("processing_status")!!).getJSONObject("worker").getString("status"))
+            }
+        } finally { server.shutdown() }
+    }
+
     private fun remote(id: Long = 7, content: String = "Server", revision: String = "a".repeat(64)): JSONObject =
         JSONObject().put("id", id).put("title", JSONObject.NULL).put("content", content)
             .put("needs_action", false).put("revision", revision)

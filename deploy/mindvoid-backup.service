@@ -1,0 +1,7 @@
+[Unit]
+Description=Consistent MindVoid daily backup
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/home/r/.local/share/mindvoid/releases/0.4.0/.venv/bin/python /home/r/.local/share/mindvoid/releases/0.4.0/backend/database_backup.py --database /home/r/.local/share/mindvoid/data/mindvoid.db --directory /home/r/.local/share/mindvoid/backups/daily

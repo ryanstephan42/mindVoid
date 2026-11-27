@@ -130,6 +130,8 @@ implemented in this first version.
 
 Existing React routes remain unchanged. Startup adds only `sync_identity` and
 `sync_receipts` and `processing_jobs` tables, alongside the existing `last_seen_at` migration.
+Version0.4.0 adds scheduled notices, explicit issue watches, agent-plan audit and
+worker heartbeat tables without replacing existing thought/sync data.
 `GET /sync/snapshot` returns protocol 1, a persistent server identity, complete
 thoughts with revisions, links and drawings. `POST /sync/operations` accepts
 create/update/delete thought operations and requires the same bearer authentication
@@ -158,11 +160,19 @@ an unchanged, fully synced local thought and the exact server proposal revision.
 Offline decisions are not queued; refresh after reconnecting. Sync errors do not
 discard captured thoughts or the previous proposal cache.
 
-Only approved proposals can create a family task. A date is not a notification
-promise. Failed processing needs server attention. An uncertain delivery may
-already have created a task: check the task board; the worker will not blindly
-retry. See the root README for worker setup and recovery. Upgrading the APK keeps
-the Void and existing local data; retain the same signing key and use `adb install -r`.
+Version0.4.0 adds exact calendar/expense/issue/reminder review, safe failed-job
+retry, read-only uncertain-delivery verification, worker/backup attention and
+**More > Issue plans** with a separate read-only plan approval. Nothing interrupts
+capture. Calendar and reminder times display the configured timezone. A task date
+is not a notification promise; only an approved scheduled reminder sends a notice.
+See the root README for private connector setup and recovery.
+
+An uncertain delivery may already exist: verify its exact destination record;
+the worker will not blindly replay a POST. Upgrading keeps the Void and existing
+local data. For release signing, use `deploy/sign_android.py` with the actual
+Gradle-selected installed signing key and verified lineage. Do not uninstall or
+clear app data to bypass a signature mismatch. Install only with fresh device
+authorization and `adb install -r`.
 
 ## Validation
 

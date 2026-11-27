@@ -109,6 +109,7 @@ private fun VoidHome(app: MindVoidApp) {
     var editor by remember { mutableStateOf<InboxItem?>(null) }
     var settings by remember { mutableStateOf(false) }
     var proposals by remember { mutableStateOf(false) }
+    var issuePlans by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<InboxItem?>(null) }
     var resolving by remember { mutableStateOf<InboxItem?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -172,6 +173,8 @@ private fun VoidHome(app: MindVoidApp) {
                     DropdownMenuItem(text = { Text("Sync details") }, onClick = { menu = false; details = true })
                     DropdownMenuItem(text = { Text("Suggested family actions") },
                         onClick = { menu = false; proposals = true })
+                    DropdownMenuItem(text = { Text("Issue plans") },
+                        onClick = { menu = false; issuePlans = true })
                     DropdownMenuItem(text = { Text("Export my thoughts") },
                         onClick = { menu = false; export.launch("mindvoid-void.json") })
                 }
@@ -186,11 +189,25 @@ private fun VoidHome(app: MindVoidApp) {
         }
         Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(16.dp)) {
             val status = app.store.metadata("status").orEmpty()
+            val processingStatus = app.store.metadata("processing_status")?.let(::JSONObject)
+            val processing = processingStatus?.optJSONObject("worker")
+            val workerAttention = processing != null &&
+                (!processing.optBoolean("recent") || processing.optString("status") != "running")
+            val notices = processingStatus?.optJSONObject("notices")
+            val noticeAttention = notices != null && (!notices.optBoolean("recent") || notices.optString("status") != "running")
+            val backup = processingStatus?.optJSONObject("backup")
+            val backupAttention = backup != null && (!backup.optBoolean("recent") || backup.optString("status") != "ready")
+            val processingAttention = workerAttention || backupAttention || noticeAttention
             val attention = items.any { it.conflict != null } || listOf("error", "stopped", "expired", "rejected", "HTTP", "required")
                 .any { status.contains(it, ignoreCase = true) }
-            if (attention || savedMap.warning != null) {
-                TextButton(onClick = { details = true }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                    Text(if (savedMap.warning != null) "Some drawings need attention" else "Sync needs attention",
+            if (attention || savedMap.warning != null || processingAttention) {
+                TextButton(onClick = {
+                    if (processingAttention && !attention && savedMap.warning == null) proposals = true else details = true
+                }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                    Text(if (savedMap.warning != null) "Some drawings need attention"
+                        else if (noticeAttention && !workerAttention && !attention) "Reminders need attention"
+                        else if (backupAttention && !workerAttention && !attention) "Backups need attention"
+                        else if (processingAttention && !attention) "Processing needs attention" else "Sync needs attention",
                         color = Color(0xFFFBBF24))
                 }
             }
@@ -258,6 +275,7 @@ private fun VoidHome(app: MindVoidApp) {
     }
     if (settings) ServerSettings(app, onDismiss = { settings = false })
     if (proposals) ProposalReview(app, onDismiss = { proposals = false })
+    if (issuePlans) IssuePlanReview(app, onDismiss = { issuePlans = false })
     deleting?.let { current ->
         AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Delete thought?") },
             text = { Text("The deletion is saved offline and synced later. Its server links will also be removed. Drawings are unchanged.") },
@@ -294,8 +312,10 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
     val records = if (array == null) emptyList() else (0 until array.length()).map { array.getJSONObject(it) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var recoveryId by remember { mutableStateOf<String?>(null) }
+    var recoveryReference by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    fun refresh(decision: JSONObject? = null, approve: Boolean = false) {
+    fun refresh(decision: JSONObject? = null, operation: String = "dismiss", reference: String? = null) {
         scope.launch {
             busy = true
             error = null
@@ -307,16 +327,16 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
                         val api = Api(connection)
                         check(SyncEngine(app.store, api).run()) { "Finish syncing your pending thoughts before deciding." }
                         if (decision != null) {
-                            if (approve) {
+                            if (operation == "approve") {
                                 val item = app.store.list().find { it.serverId == decision.getLong("thought_id") }
                                 check(proposalMatchesLocal(decision, item)) {
                                     "Your thought has changed or is not synced. Refresh before approving."
                                 }
                             }
                             val payload = JSONObject().put("source_revision", decision.getString("source_revision"))
-                                .put("proposal_hash", decision.getString("proposal_hash"))
-                            val action = if (approve) "approve" else "dismiss"
-                            api.request("/processing/proposals/${decision.getString("id")}/$action", payload)
+                                .put("proposal_hash", decision.opt("proposal_hash") ?: JSONObject.NULL)
+                            reference?.let { payload.put("reference", it) }
+                            api.request("/processing/proposals/${decision.getString("id")}/$operation", payload)
                         }
                         app.store.saveProposals(api.request("/processing/proposals"))
                     }
@@ -333,13 +353,31 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text("Nothing is created without your approval. You can keep using the Void without deciding.")
+                app.store.metadata("processing_status")?.let(::JSONObject)?.optJSONObject("worker")?.let { worker ->
+                    if (!worker.optBoolean("recent") || worker.optString("status") != "running") {
+                        Text("Processing worker needs server attention.", color = Color(0xFFFCA5A5))
+                        if (!worker.isNull("error")) Text(worker.getString("error"))
+                    }
+                    app.store.metadata("processing_status")?.let(::JSONObject)?.optJSONObject("backup")?.let { backup ->
+                        if (!backup.optBoolean("recent") || backup.optString("status") != "ready") {
+                            Text("Daily backup needs server attention.", color = Color(0xFFFCA5A5))
+                        }
+                        app.store.metadata("processing_status")?.let(::JSONObject)?.optJSONObject("notices")?.let { notices ->
+                            if (!notices.optBoolean("recent") || notices.optString("status") != "running") {
+                                Text("Scheduled reminders need server attention.", color = Color(0xFFFCA5A5))
+                            }
+                        }
+                    }
+                }
                 error?.let { Text(it, color = Color(0xFFFCA5A5), modifier = Modifier.padding(top = 12.dp)) }
                 if (records.isEmpty()) Text(if (busy) "Checking..." else "No suggested actions yet.",
                     modifier = Modifier.padding(top = 12.dp))
                 records.forEach { record ->
                     val task = record.optJSONObject("task")
+                    val action = record.optJSONObject("action")
+                    val kind = action?.optString("kind") ?: "family_task"
                     val status = record.getString("status")
-                    Text(task?.optString("title") ?: "Considering a thought",
+                    Text(task?.optString("title") ?: action?.optString("title") ?: "Considering a thought",
                         style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 20.dp))
                     task?.let {
                         Text(it.getString("description"))
@@ -347,24 +385,55 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
                         Text(if (it.isNull("dueDate")) "No due date" else "Due: ${it.getString("dueDate")}")
                         Text("No assignee or repeating schedule. A due date is not a notification promise.")
                     }
+                    if (task == null && action != null) ActionSummary(action)
                     record.optJSONObject("source")?.let {
                         Text("From: ${it.getString("content")}", maxLines = 4, modifier = Modifier.padding(top = 8.dp))
                     }
                     Text(when (status) {
                         "proposed" -> "Awaiting your approval"
                         "approved", "preparing", "sending" -> "Approved; delivery pending"
-                        "done" -> "Created in the family task board"
-                        "uncertain" -> "Delivery uncertain. Check the task board; this will not be automatically retried."
+                        "done" -> when (kind) {
+                            "calendar_event" -> "Created in the approved family calendars"
+                            "budget_entry" -> "Expense recorded"
+                            "github_issue" -> "GitHub issue created. Agent kickoff is a separate approval in Issue plans."
+                            "reminder" -> "Reminder: ${record.optString("notice_status", "scheduled")}"
+                            else -> "Created in the family task board"
+                        }
+                        "uncertain" -> "Delivery uncertain. Verify the destination; no blind retry will occur."
                         "failed" -> "Processing needs server attention"
                         else -> "Considering this thought"
                     })
                     if (!record.isNull("error")) Text(record.getString("error"), color = Color(0xFFFCA5A5))
+                    if (!record.isNull("notice_error")) Text(record.getString("notice_error"), color = Color(0xFFFCA5A5))
                     if (status == "proposed") {
                         val item = app.store.list().find { it.serverId == record.getLong("thought_id") }
                         Row {
                             TextButton(enabled = !busy && proposalMatchesLocal(record, item),
-                                onClick = { refresh(record, true) }) { Text("Approve task") }
+                                onClick = { refresh(record, "approve") }) { Text("Approve action") }
                             TextButton(enabled = !busy, onClick = { refresh(record) }) { Text("Dismiss") }
+                        }
+                    }
+                    if (status == "failed") TextButton(enabled = !busy,
+                        onClick = { refresh(record, "retry") }) { Text("Retry processing") }
+                    if (record.optString("notice_status") == "failed") TextButton(enabled = !busy,
+                        onClick = { refresh(record, "retry-notice") }) { Text("Retry scheduled reminder") }
+                    if (status == "uncertain" || record.optString("notice_status") == "uncertain") {
+                        Text("Recovery verifies an existing record; it does not create another.")
+                        if (kind == "calendar_event") {
+                            TextButton(enabled = !busy, onClick = {
+                                refresh(record, "verify-delivered", record.getString("id"))
+                            }) { Text("Verify calendar event") }
+                        } else {
+                            TextButton(enabled = !busy, onClick = {
+                                recoveryId = record.getString("id"); recoveryReference = ""
+                            }) { Text("Verify delivered record") }
+                            if (recoveryId == record.getString("id")) {
+                                OutlinedTextField(recoveryReference, { recoveryReference = it },
+                                    label = { Text(if (kind == "github_issue") "owner/repo#number" else "Destination record ID") })
+                                TextButton(enabled = !busy && recoveryReference.isNotBlank(), onClick = {
+                                    refresh(record, "verify-delivered", recoveryReference)
+                                }) { Text("Verify only") }
+                            }
                         }
                     }
                 }

@@ -63,6 +63,9 @@ class SyncEngine(private val store: Store, private val api: Api) {
                 }) {
                     store.saveProposals(api.request("/processing/proposals"))
                 }
+                if (capabilities != null && (0 until capabilities.length()).any {
+                    capabilities.optString(it) == "action_proposals"
+                }) store.saveProcessingStatus(api.request("/processing/status"))
                 val conflicts = store.list().count { it.conflict != null }
                 store.status(if (conflicts > 0) "$conflicts conflict(s): choose which copy to keep."
                     else "Synced ${Instant.now()}")

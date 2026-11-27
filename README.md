@@ -51,8 +51,9 @@ owner's installed, authenticated Copilot CLI, without tools. Concrete family
 tasks/reminders become proposals; reflections do not become forced tasks.
 **Nothing is written to the family task board without explicit approval of the
 exact current proposal.** Android exposes review under More > Suggested family
-actions, preserving the floating Void. Calendar, budget and GitHub integrations
-remain future scope. Copilot usage consumes the owner's allowance; coverage and
+actions, preserving the floating Void. Optional calendar events, USD expenses,
+GitHub issues and scheduled Matrix notices use the same exact-approval gate.
+Copilot usage consumes the owner's allowance; coverage and
 future quota availability are not guaranteed.
 
 ### Approval-gated family tasks
@@ -81,10 +82,10 @@ A due date does **not** promise a scheduled notification.
 
 Classifier failures and pre-send authentication/configuration failures retry
 with capped backoff, stopping after five attempts with a visible failed state.
-Operators should fix the cause before resetting a failed job to `queued`
-(classification) or `approved` (if `approved_at` exists), clearing attempts and
-lease fields in a backed-up, stopped-worker database. Do not change approval
-hashes or source revisions to bypass a stale proposal.
+Operators should fix the cause before using **Retry processing**. The authenticated
+retry endpoint accepts only a failed, current source/proposal and never retries
+an uncertain external write. Do not change approval hashes or source revisions
+to bypass a stale proposal.
 
 The deployed task API has no idempotency-key support. Dispatch therefore records
 `sending` before its single POST. A lost/invalid response or interrupted delivery
@@ -94,6 +95,93 @@ prefers no duplicate tasks over guaranteed automatic delivery. A SQLite write
 lock spans the final revision check and POST (up to 20 seconds), so concurrent
 sync can temporarily retry rather than race a thought edit against dispatch.
 Keep the processing audit table, sync identity and receipts with database backups.
+
+### Additional approved integrations (0.4.0)
+
+Set `MINDVOID_ACTION_CONFIG_FILE` on API and worker to an owner-only JSON file.
+Start from `deploy/actions.example.json`, replacing placeholders privately.
+The public destination (including calendar recipients, ledger URL, repository or
+Matrix room) is part of the proposal hash. Changing it invalidates an old approval.
+Only explicitly configured kinds are available; missing intent, time, duration,
+amount or category does not become an invented action.
+
+Nextcloud receives an identical CalDAV event in each approved family calendar,
+using a deterministic UID and conditional PUT. Partial calendar delivery is
+uncertain, not automatically replayed. BudgetApp receives only date, description,
+positive whole-cent USD amount and an explicit existing category; no debt,
+group, balance or account adjustments. Its fingerprint conflict is an uncertain
+delivery that must be verified, not a reason to issue another POST. GitHub issue
+creation is limited to the configured repository allowlist.
+
+**More > Issue plans** watches only issues the user explicitly selects (or issues
+created by an approved proposal). Watching is not kickoff permission. Each
+tool-free, read-only Copilot plan needs approval of the exact current issue hash;
+closed or edited issues cannot reuse it. There is one running plan, durable run
+IDs, no repository writes, no PRs and no merges. Interrupted plans remain uncertain.
+Issue text and classifier text are untrusted data, never shell authority.
+
+An explicitly timed reminder creates a durable scheduled Matrix `m.notice` for the
+approved room. The transaction ID and privately persisted client session must
+remain unchanged across retries. Session replacement or exhausted ambiguous
+delivery becomes uncertain. Use a separate persistent Matrix device/token; do
+not log out the existing family bot. Notifications catch up after restarts and
+may be delayed while the server or Matrix is unavailable. A family-task due date
+alone is still not a notification.
+
+For production, set `MINDVOID_SEPARATE_NOTICES=1` on API and worker and run
+`python reminder_worker.py` with the same private configuration. Its dedicated
+service polls due notices independently of long Copilot plans; a runtime lock
+prevents duplicate notice workers. Its heartbeat/failures are visible in Android.
+
+**Verify delivered record** reads the destination and checks the approved payload
+before marking an uncertain action complete. It never resends it. Calendar
+recovery requires the exact action UID in every approved calendar; other kinds
+require the exact destination record ID (`owner/repo#number` for an issue).
+
+### Daily backups and release signing
+
+`backend/database_backup.py` uses SQLite's backup API, including committed WAL
+data, and verifies a restore in a private temporary database before publishing
+the snapshot. The daily timer runs at 03:00 America/New_York, catches missed runs,
+and retains 30 named daily snapshots without pruning manual/pre-upgrade backups.
+Keep the backup directory owner-only. Set `MINDVOID_BACKUP_STATUS_FILE` to its
+`status.json`; backup/worker failures appear as a quiet attention link in Android.
+
+```bash
+python backend/database_backup.py --database /private/mindvoid.db --directory /private/backups
+python backend/database_backup.py --database /private/backups/mindvoid-YYYY-MM-DD.sqlite3 \
+  --directory /private/backups --verify
+```
+
+Stop writers before a production restore. Never restore old identity/receipts
+over newer live operations or blindly retry external actions from a backup.
+Preserve newer audit data and reconcile destination records first; a destructive
+recovery requires an explicit migration/reconciliation decision.
+
+`deploy/sign_android.py` prepares a private production key and signing lineage,
+then verifies a release APK for the old API26 signer and the rotated API37 signer.
+First run Gradle `signingReport`: the SDK can use
+`~/.config/.android/debug.keystore`, not `~/.android/debug.keystore`.
+Preparation must verify the old key against the actual installed APK. Keys,
+passwords and lineage stay outside the repository and downloadable artifacts.
+Keep secure backups of both signing keys; do not regenerate an identity to solve
+an upgrade failure. Preparing a release does not authorize installing it.
+
+```bash
+python deploy/sign_android.py prepare --directory /private/signing --old-key /actual/debug.keystore \
+  --installed-apk /private/current-installed.apk --apksigner /sdk/build-tools/apksigner
+cd android && ./gradlew assembleRelease && cd ..
+python deploy/sign_android.py sign --directory /private/signing --old-key /actual/debug.keystore \
+  --apk android/app/build/outputs/apk/release/app-release-unsigned.apk \
+  --output /private/mindvoid-release.apk --apksigner /sdk/build-tools/apksigner
+```
+
+Deploy a separate release only after backing up the database, private configuration
+and service units. Preserve the stable API password, token-signing secret, database
+identity, receipts and Tailscale URL. Rollback must keep the current database and
+disable processing before an older worker can see unfamiliar action kinds; never
+restore an old snapshot automatically. Server activation and phone upgrades
+require separate approval from source/build preparation.
 
 Deploy into a separate release directory; back up legacy SQLite while its writers
 are stopped and operate on a preserved copy. Add the new tables on that copy.

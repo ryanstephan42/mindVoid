@@ -242,6 +242,63 @@ class ProcessingJobModel(Base):
     created_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
 
 
+class ScheduledNoticeModel(Base):
+    __tablename__ = "scheduled_notices"
+
+    id = Column(String(36), primary_key=True)
+    thought_id = Column(Integer, nullable=False, index=True)
+    source_revision = Column(String(64), nullable=False)
+    proposal = Column(Text, nullable=False)
+    due_at = Column(DateTime, nullable=False)
+    status = Column(String(20), nullable=False, default="queued")
+    external_id = Column(String(250), nullable=True)
+    error = Column(String(500), nullable=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    available_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
+    lease_until = Column(DateTime, nullable=True)
+    session_hash = Column(String(64), nullable=True)
+
+
+class IssueWatchModel(Base):
+    __tablename__ = "issue_watches"
+    __table_args__ = (UniqueConstraint("repository", "number"),)
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    repository = Column(String(200), nullable=False)
+    number = Column(Integer, nullable=False)
+    issue_hash = Column(String(64), nullable=True)
+    issue = Column(Text, nullable=True)
+    error = Column(String(500), nullable=True)
+
+
+class AgentPlanModel(Base):
+    __tablename__ = "agent_plans"
+    __table_args__ = (UniqueConstraint("watch_id", "issue_hash"),)
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    watch_id = Column(String(36), nullable=False)
+    issue_hash = Column(String(64), nullable=False)
+    issue = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="queued")
+    plan = Column(Text, nullable=True)
+    error = Column(String(500), nullable=True)
+    created_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
+
+
+class WorkerHealthModel(Base):
+    __tablename__ = "worker_health"
+    id = Column(Integer, primary_key=True)
+    last_seen_at = Column(DateTime, nullable=False)
+    status = Column(String(20), nullable=False)
+    error = Column(String(500), nullable=True)
+
+
+def report_worker_health(db, worker_id, status, error=None):
+    health = db.get(WorkerHealthModel, worker_id)
+    if health is None:
+        health = WorkerHealthModel(id=worker_id)
+        db.add(health)
+    health.last_seen_at, health.status, health.error = utc_now().replace(tzinfo=None), status, error
+
+
 def ensure_schema(db_engine):
     inspector = inspect(db_engine)
     if not inspector.has_table("thoughts"):
@@ -749,7 +806,8 @@ def sync_snapshot(db: Session = Depends(get_db)):
     server_id = begin_sync(db)
     result = {
         "protocol": 1,
-        "capabilities": ["thought_positions"] + (["thought_proposals"] if processing_enabled() else []),
+        "capabilities": ["thought_positions"] + (
+            ["thought_proposals", "action_proposals", "issue_plans"] if processing_enabled() else []),
         "server_id": server_id,
         "thoughts": [sync_thought(thought, db) for thought in db.query(ThoughtModel).all()],
         "links": [Link.model_validate(link).model_dump() for link in db.query(LinkModel).all()],
@@ -828,6 +886,11 @@ def processing_enabled() -> bool:
     return os.getenv("MINDVOID_PROCESSING_ENABLED", "0") == "1"
 
 
+def require_processing_actions():
+    if not processing_enabled() or not is_auth_required():
+        raise HTTPException(503, detail="External actions require enabled processing and server authentication")
+
+
 def processing_revision(thought: ThoughtModel) -> str:
     data = Thought.model_validate(thought).model_dump(mode="json")
     # Spatial movement and resurfacing do not alter the task being considered.
@@ -843,6 +906,11 @@ def invalidate_processing(thought_id: int, db: Session, current_revision: Option
     if current_revision is not None:
         query = query.filter(ProcessingJobModel.source_revision != current_revision)
     query.update({"status": "stale", "lease_token": None, "lease_until": None}, synchronize_session=False)
+    notices = db.query(ScheduledNoticeModel).filter(
+        ScheduledNoticeModel.thought_id == thought_id, ScheduledNoticeModel.status == "queued")
+    if current_revision is not None:
+        notices = notices.filter(ScheduledNoticeModel.source_revision != current_revision)
+    notices.update({"status": "stale"}, synchronize_session=False)
 
 
 def queue_thought(thought: ThoughtModel, db: Session, *, new: bool = False):
@@ -863,17 +931,22 @@ def current_processing_thought(job: ProcessingJobModel, db: Session):
 
 
 def proposal_view(job: ProcessingJobModel, db: Session):
+    from action_proposals import public_action
     thought = current_processing_thought(job, db)
+    notice = db.get(ScheduledNoticeModel, job.id)
     return {
         "id": job.id, "thought_id": job.thought_id, "source_revision": job.source_revision,
         "status": job.status, "proposal_hash": job.proposal_hash,
         "proposal": json.loads(job.proposal) if job.proposal else None,
         "task": family_task_payload(json.loads(job.proposal)) if job.proposal else None,
+        "action": public_action(json.loads(job.proposal)) if job.proposal else None,
         "source": {
             "title": thought.title, "content": thought.content, "needs_action": thought.needs_action,
             "created_at": Thought.model_validate(thought).model_dump(mode="json")["created_at"],
         } if thought else None,
         "error": job.error, "external_id": job.external_id,
+        "notice_status": notice.status if notice else None,
+        "notice_error": notice.error if notice else None,
     }
 
 
@@ -901,6 +974,23 @@ def list_proposals(db: Session = Depends(get_db)):
     return {"proposals": [proposal_view(job, db) for job in jobs], "enabled": processing_enabled()}
 
 
+@app.get("/processing/status", dependencies=[Depends(require_auth)])
+def processing_status(db: Session = Depends(get_db)):
+    from database_backup import backup_health
+    health = db.get(WorkerHealthModel, 1)
+    recent = health is not None and health.last_seen_at >= utc_now().replace(tzinfo=None) - timedelta(minutes=10)
+    result = {"worker": {"status": health.status if health else "missing", "recent": recent,
+                       "error": health.error if health else "Processing worker has not reported a heartbeat"},
+            "backup": backup_health(os.getenv("MINDVOID_BACKUP_STATUS_FILE"))}
+    if os.getenv("MINDVOID_SEPARATE_NOTICES") == "1":
+        notices = db.get(WorkerHealthModel, 2)
+        result["notices"] = {
+            "status": notices.status if notices else "missing",
+            "recent": notices is not None and notices.last_seen_at >= utc_now().replace(tzinfo=None) - timedelta(minutes=2),
+            "error": notices.error if notices else "Scheduled notice worker has not reported a heartbeat"}
+    return result
+
+
 def decide_proposal(job_id: str, decision: ProposalDecision, db: Session, approve: bool):
     if not processing_enabled() or not is_auth_required():
         raise HTTPException(status_code=503, detail="Proposal decisions require enabled processing and server authentication")
@@ -911,6 +1001,14 @@ def decide_proposal(job_id: str, decision: ProposalDecision, db: Session, approv
     if (job.source_revision != decision.source_revision or job.proposal_hash != decision.proposal_hash
             or current_processing_thought(job, db) is None):
         raise HTTPException(status_code=409, detail="Thought or proposal changed; refresh before deciding")
+    proposal = json.loads(job.proposal) if job.proposal else None
+    if proposal and proposal.get("destination"):
+        from action_proposals import configuration, destination, ProposalInvalid
+        try:
+            if proposal["destination"] != destination(proposal, configuration()):
+                raise HTTPException(409, detail="Action destination changed; a new approval is required")
+        except (ProposalInvalid, OSError, ValueError, KeyError) as error:
+            raise HTTPException(503, detail="Action configuration needs attention") from error
     desired = "approved" if approve else "dismissed"
     if job.status == desired or (approve and job.status in ("preparing", "sending", "done", "uncertain")):
         result = proposal_view(job, db)
@@ -935,3 +1033,78 @@ def approve_proposal(job_id: str, decision: ProposalDecision, db: Session = Depe
 @app.post("/processing/proposals/{job_id}/dismiss", dependencies=[Depends(require_auth)])
 def dismiss_proposal(job_id: str, decision: ProposalDecision, db: Session = Depends(get_db)):
     return decide_proposal(job_id, decision, db, False)
+
+
+class RecoveryDecision(ProposalDecision):
+    reference: str = Field(min_length=1, max_length=250)
+
+
+class RetryDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_revision: str = Field(min_length=64, max_length=64)
+    proposal_hash: Optional[str] = Field(default=None, min_length=64, max_length=64)
+
+
+@app.post("/processing/proposals/{job_id}/retry",
+          dependencies=[Depends(require_auth), Depends(require_processing_actions)])
+def retry_processing(job_id: str, decision: RetryDecision, db: Session = Depends(get_db)):
+    begin_sync(db)
+    job = db.get(ProcessingJobModel, job_id)
+    if (job is None or job.status != "failed" or job.source_revision != decision.source_revision
+            or job.proposal_hash != decision.proposal_hash or current_processing_thought(job, db) is None):
+        raise HTTPException(409, detail="Only the exact current failed pre-send job may be retried")
+    job.status = "approved" if job.approved_at else "queued"
+    job.attempts, job.available_at, job.lease_token, job.lease_until = 0, utc_now().replace(tzinfo=None), None, None
+    result = proposal_view(job, db)
+    db.commit()
+    return result
+
+
+@app.post("/processing/proposals/{job_id}/retry-notice",
+          dependencies=[Depends(require_auth), Depends(require_processing_actions)])
+def retry_notice(job_id: str, decision: RetryDecision, db: Session = Depends(get_db)):
+    begin_sync(db)
+    job, notice = db.get(ProcessingJobModel, job_id), db.get(ScheduledNoticeModel, job_id)
+    if (job is None or notice is None or notice.status != "failed" or notice.session_hash is not None
+            or job.source_revision != decision.source_revision or job.proposal_hash != decision.proposal_hash
+            or current_processing_thought(job, db) is None):
+        raise HTTPException(409, detail="Only a current reminder that failed before any send can be retried")
+    notice.status, notice.attempts, notice.available_at = "queued", 0, utc_now().replace(tzinfo=None)
+    result = proposal_view(job, db)
+    db.commit()
+    return result
+
+
+@app.post("/processing/proposals/{job_id}/verify-delivered",
+          dependencies=[Depends(require_auth), Depends(require_processing_actions)])
+def verify_delivered(job_id: str, decision: RecoveryDecision, db: Session = Depends(get_db)):
+    from action_integrations import ActionRouter, IntegrationUnavailable, ApprovalChanged
+    from action_proposals import configuration
+    job = db.get(ProcessingJobModel, job_id)
+    notice = db.get(ScheduledNoticeModel, job_id)
+    if (job is None or (job.status != "uncertain" and (notice is None or notice.status != "uncertain"))
+            or job.source_revision != decision.source_revision or job.proposal_hash != decision.proposal_hash):
+        raise HTTPException(409, detail="Only the exact uncertain action can be reconciled")
+    proposal = json.loads(job.proposal)
+    if proposal["kind"] == "calendar_event" and decision.reference != job.id:
+        raise HTTPException(409, detail="Calendar recovery must use this action's exact UID")
+    try:
+        matches = ActionRouter(configuration()).verify_delivery(proposal, decision.reference)
+    except (IntegrationUnavailable, ApprovalChanged, OSError, ValueError, KeyError) as error:
+        raise HTTPException(503, detail="Destination could not be verified; no write or retry occurred") from error
+    if not matches:
+        raise HTTPException(409, detail="Destination record does not exactly match; no write or retry occurred")
+    begin_sync(db)
+    db.refresh(job)
+    if job.source_revision != decision.source_revision or job.proposal_hash != decision.proposal_hash:
+        raise HTTPException(409, detail="Action changed during verification")
+    if notice is not None:
+        notice.status, notice.external_id, notice.error = "done", decision.reference, None
+    else:
+        job.status, job.external_id, job.error = "done", decision.reference, None
+    result = proposal_view(job, db)
+    db.commit()
+    return result
+
+
+import issue_plans

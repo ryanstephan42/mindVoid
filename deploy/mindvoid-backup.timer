@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily MindVoid backup with 30-day retention
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 America/New_York
+Persistent=true
+RandomizedDelaySec=10m
+Unit=mindvoid-backup.service
+
+[Install]
+WantedBy=timers.target

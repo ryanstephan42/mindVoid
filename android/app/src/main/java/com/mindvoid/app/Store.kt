@@ -365,9 +365,55 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
 
     @Synchronized
     fun saveProposals(response: JSONObject) = transaction { db ->
-        check(response.optJSONArray("proposals") != null) { "Invalid proposal response" }
+        val records = response.optJSONArray("proposals") ?: error("Invalid proposal response")
+        for (index in 0 until records.length()) {
+            val record = records.getJSONObject(index)
+            check(record.getString("id").isNotBlank() && record.getLong("thought_id") > 0 &&
+                record.getString("source_revision").matches(Regex("[0-9a-f]{64}"))) { "Invalid proposal identity" }
+            check(record.getString("status") in setOf("queued", "classifying", "proposed", "approved",
+                "preparing", "sending", "done", "failed", "uncertain", "stale", "none", "dismissed")) {
+                "Invalid proposal status"
+            }
+            record.optJSONObject("action")?.let { action ->
+                check(action.getString("kind") in setOf("family_task", "calendar_event", "budget_entry",
+                    "github_issue", "reminder")) { "Unsupported proposed action" }
+                if (action.getString("kind") == "family_task") {
+                    check(record.optJSONObject("task") != null) { "Missing family-task payload" }
+                }
+                action.getString("title"); action.getString("description")
+                (if (action.getString("kind") == "family_task") action.optJSONObject("details")
+                    else action.getJSONObject("details"))?.let { detail ->
+                    when (action.getString("kind")) {
+                        "calendar_event" -> {
+                            java.time.Instant.parse(detail.getString("start_at"))
+                            java.time.Instant.parse(detail.getString("end_at"))
+                            java.time.ZoneId.of(detail.getString("timezone"))
+                            detail.getString("location")
+                        }
+                        "budget_entry" -> {
+                            detail.getString("amount"); detail.getString("currency")
+                            detail.getString("category"); detail.getString("date")
+                        }
+                        "reminder" -> {
+                            java.time.Instant.parse(action.getString("due_at"))
+                            java.time.ZoneId.of(detail.getString("timezone"))
+                        }
+                        "github_issue" -> detail.getString("repository")
+                    }
+                }
+            }
+        }
         db.execSQL("INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)",
             arrayOf("proposals", response.toString()))
+    }
+
+    @Synchronized
+    fun saveProcessingStatus(response: JSONObject) = transaction { db ->
+        val worker = response.getJSONObject("worker")
+        worker.getString("status"); worker.getBoolean("recent")
+        response.optJSONObject("backup")?.let { it.getString("status"); it.getBoolean("recent") }
+        response.optJSONObject("notices")?.let { it.getString("status"); it.getBoolean("recent") }
+        putMetadata(db, "processing_status", response.toString())
     }
 
     @Synchronized

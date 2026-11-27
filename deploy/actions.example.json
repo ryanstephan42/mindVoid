@@ -1,0 +1,31 @@
+{
+  "timezone": "America/New_York",
+  "family_task": {
+    "url": "http://127.0.0.1:5123",
+    "username": "SET_PRIVATELY",
+    "password": "SET_PRIVATELY"
+  },
+  "calendar_event": {
+    "url": "http://127.0.0.1:8090",
+    "calendar": "SET_EXISTING_CALENDAR",
+    "accounts": {
+      "family-member-one": "SET_PRIVATE_APP_PASSWORD",
+      "family-member-two": "SET_PRIVATE_APP_PASSWORD",
+      "family-member-three": "SET_PRIVATE_APP_PASSWORD"
+    }
+  },
+  "budget_entry": {
+    "url": "http://127.0.0.1:3000",
+    "categories": ["SET_EXPLICIT_EXISTING_CATEGORY"]
+  },
+  "github_issue": {
+    "repositories": ["ryanstephan42/mindVoid"],
+    "token_file": "/home/r/.local/share/mindvoid/github-token"
+  },
+  "reminder": {
+    "url": "http://127.0.0.1:8008",
+    "room_id": "!SET_EXISTING_INBOX:example.invalid",
+    "user_id": "@SET_EXISTING_BOT:example.invalid",
+    "token_file": "/home/r/.local/share/mindvoid/matrix-token"
+  }
+}

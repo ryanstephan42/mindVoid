@@ -1,35 +1,32 @@
 """Server worker: classify new thoughts, then dispatch explicitly approved tasks."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import time
 import uuid
-from datetime import timedelta
+from datetime import timedelta, timezone, datetime
 from pathlib import Path
 
 import httpx
 from copilot_classifier import ClassificationError, classify_thought, validate_proposal
 from main import (
-    ProcessingJobModel, SessionLocal, begin_sync, canonical_json,
+    ProcessingJobModel, ScheduledNoticeModel, IssueWatchModel, WorkerHealthModel,
+    SessionLocal, begin_sync, canonical_json,
     current_processing_thought, family_task_payload, processing_enabled, utc_now,
+    report_worker_health,
 )
+from action_proposals import configuration
+from action_integrations import ActionRouter, ApprovalChanged, IntegrationUnavailable, DeliveryUncertain
 
 logger = logging.getLogger(__name__)
 
 
 def now():
     return utc_now().replace(tzinfo=None)
-
-
-class IntegrationUnavailable(RuntimeError):
-    pass
-
-
-class DeliveryUncertain(RuntimeError):
-    pass
 
 
 class TaskBoard:
@@ -85,10 +82,11 @@ class TaskBoard:
 
 
 class Processor:
-    def __init__(self, sessions=SessionLocal, classifier=classify_thought, taskboard=None):
+    def __init__(self, sessions=SessionLocal, classifier=classify_thought, taskboard=None, integrations=None):
         self.sessions = sessions
         self.classifier = classifier
         self.taskboard = taskboard
+        self.integrations = integrations
 
     def claim(self):
         with self.sessions() as db:
@@ -156,7 +154,9 @@ class Processor:
         if kind == "classify":
             try:
                 proposal = validate_proposal(self.classifier(title, content))
-            except ClassificationError as error:
+                if self.integrations is not None:
+                    proposal = self.integrations.bind(proposal)
+            except (ClassificationError, IntegrationUnavailable) as error:
                 self.retry(job_id, token, str(error))
                 return True
             with self.sessions() as db:
@@ -175,10 +175,24 @@ class Processor:
                     job.lease_until = None
                 db.commit()
             return True
+        with self.sessions() as db:
+            proposal = json.loads(db.get(ProcessingJobModel, job_id).proposal)
         try:
-            if self.taskboard is None:
+            if self.integrations is not None:
+                credential = self.integrations.prepare(proposal)
+            elif self.taskboard is None:
                 raise IntegrationUnavailable("Family task integration has not been configured")
-            credential = self.taskboard.prepare()
+            else:
+                credential = self.taskboard.prepare()
+        except ApprovalChanged as error:
+            with self.sessions() as db:
+                begin_sync(db)
+                job = db.get(ProcessingJobModel, job_id)
+                if job is not None and job.lease_token == token:
+                    job.status, job.error = "stale", str(error)
+                    job.lease_token, job.lease_until = None, None
+                db.commit()
+            return True
         except (IntegrationUnavailable, OSError) as error:
             self.retry(job_id, token, str(error), dispatch=True)
             return True
@@ -207,7 +221,24 @@ class Processor:
                 # Hold the SQLite write lock during dispatch so edits/deletes cannot
                 # cross the final revision check and the approved external write.
                 try:
-                    job.external_id = self.taskboard.send(family_task_payload(json.loads(job.proposal)), credential)
+                    if proposal["kind"] == "reminder":
+                        if self.integrations is None:
+                            raise IntegrationUnavailable("Reminder integration is not configured")
+                        db.add(ScheduledNoticeModel(
+                            id=job.id, thought_id=job.thought_id, source_revision=job.source_revision,
+                            proposal=job.proposal,
+                            due_at=datetime.fromisoformat(proposal["due_at"]).replace(tzinfo=None),
+                        ))
+                        job.external_id = job.id
+                    elif self.integrations is not None:
+                        job.external_id = self.integrations.send(
+                            proposal, credential, job.id, job.approved_at.replace(tzinfo=timezone.utc))
+                        if proposal["kind"] == "github_issue":
+                            repository, number = job.external_id.rsplit("#", 1)
+                            if db.query(IssueWatchModel).filter_by(repository=repository, number=int(number)).first() is None:
+                                db.add(IssueWatchModel(repository=repository, number=int(number)))
+                    else:
+                        job.external_id = self.taskboard.send(family_task_payload(proposal), credential)
                     job.status = "done"
                     job.error = None
                 except DeliveryUncertain as error:
@@ -231,14 +262,46 @@ def main():
             os.environ["TASKBOARD_BASE_URL"], token_file=os.getenv("TASKBOARD_TOKEN_FILE"),
             username=os.getenv("TASKBOARD_USERNAME"), password=os.getenv("TASKBOARD_PASSWORD"),
         )
-    processor = Processor(taskboard=taskboard)
+    config = configuration()
+    processor = Processor(taskboard=taskboard, integrations=ActionRouter(config) if config else None)
+    from issue_plans import PlanProcessor
+    from reminder_worker import NoticeProcessor
+    lock = Path(os.getenv("MINDVOID_WORKER_LOCK", ".mindvoid-worker.lock")).open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("Another MindVoid worker already owns the runtime lock")
+    plans = PlanProcessor()
+    plans.recover()
+    notices = (NoticeProcessor(SessionLocal, processor.integrations)
+               if processor.integrations and os.getenv("MINDVOID_SEPARATE_NOTICES") != "1" else None)
+    next_watch_refresh = 0
     while True:
         try:
+            with SessionLocal() as db:
+                begin_sync(db)
+                report_worker_health(db, 1, "running")
+                db.commit()
             did_work = processor.run_once()
+            if notices is not None and processing_enabled():
+                did_work = notices.run_once() or did_work
+            if processing_enabled() and time.monotonic() >= next_watch_refresh:
+                plans.refresh_watches()
+                next_watch_refresh = time.monotonic() + 30
+            did_work = plans.run_once() or did_work
         except Exception as error:
             # Do not log exception payloads which may contain private thought text.
             logger.error("Worker failed (%s); inspect database/service configuration (details withheld)",
                          type(error).__name__)
+            from sqlalchemy.exc import SQLAlchemyError
+            try:
+                with SessionLocal() as db:
+                    begin_sync(db)
+                    report_worker_health(db, 1, "failed",
+                                         f"Worker stopped ({type(error).__name__}); server attention required")
+                    db.commit()
+            except SQLAlchemyError:
+                logger.error("Could not persist worker failure; database/service attention required")
             raise SystemExit(1)
         if args.once:
             return
