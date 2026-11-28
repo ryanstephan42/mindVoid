@@ -26,6 +26,48 @@ class SyncTest {
     private fun store(): Store = Store(context, "test-${UUID.randomUUID()}.db")
 
     @Test
+    fun readyPopupIsRememberedAcrossRestartAndNeverClaimsAnUnsyncedEdit() {
+        val name = "popup-${UUID.randomUUID()}.db"
+        val copy = remote()
+        val record = JSONObject().put("id", "new-proposal").put("thought_id", 7)
+            .put("source_revision", "a".repeat(64)).put("proposal_hash", "b".repeat(64)).put("status", "proposed")
+            .put("source", JSONObject().put("title", JSONObject.NULL).put("content", "Server")
+                .put("created_at", copy.getString("created_at")).put("needs_action", false))
+        val response = JSONObject().put("proposals", JSONArray().put(record))
+        Store(context, name).use { db ->
+            db.bindIdentity(snapshot(copy)); db.acceptSnapshot(snapshot(copy)); db.saveProposals(response)
+            assertTrue(db.consumeNewProposalPopup())
+            assertFalse(db.consumeNewProposalPopup())
+        }
+        Store(context, name).use { db ->
+            db.saveProposals(response)
+            assertFalse(db.consumeNewProposalPopup())
+            record.put("id", "reconsidered-proposal")
+            db.saveProposals(response)
+            assertTrue(db.consumeNewProposalPopup())
+            db.save(db.list().single().id, "", "Unsynced edit", false)
+            record.put("id", "later-proposal")
+            db.saveProposals(response)
+            assertFalse(db.consumeNewProposalPopup())
+        }
+    }
+
+    @Test
+    fun automaticApprovalEpochIsCapturedOnlyForNewThoughtsAfterOptIn() {
+        store().use { db ->
+            db.bindIdentity(snapshot())
+            db.save(null, "", "Existing offline backlog", false)
+            db.saveAutoApproval(JSONObject().put("enabled", true).put("effective", true)
+                .put("revision", 1).put("configuration_hash", "a".repeat(64)))
+            db.save(null, "", "Future capture", false)
+            val future = db.nextOperation()!!
+            assertEquals(1, future.payload.getLong("approval_policy_revision"))
+            db.acknowledge(future, JSONObject().put("thought", remote().put("content", "Future capture")))
+            assertFalse(db.nextOperation()!!.payload.has("approval_policy_revision"))
+        }
+    }
+
+    @Test
     fun proposalApprovalRequiresMatchingSyncedThoughtWithoutPendingChanges() {
         store().use { db ->
             val copy = remote()

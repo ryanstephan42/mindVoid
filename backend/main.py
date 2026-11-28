@@ -24,6 +24,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    case,
     create_engine,
     event,
     inspect,
@@ -257,6 +258,41 @@ class ScheduledNoticeModel(Base):
     available_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
     lease_until = Column(DateTime, nullable=True)
     session_hash = Column(String(64), nullable=True)
+
+
+class ProcessingReviewHistoryModel(Base):
+    __tablename__ = "processing_review_history"
+    id = Column(String(36), primary_key=True)
+    thought_id = Column(Integer, nullable=False, index=True)
+    source_revision = Column(String(64), nullable=False)
+    record = Column(Text, nullable=False)
+    archived_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
+
+
+class AutoApprovalPolicyModel(Base):
+    __tablename__ = "auto_approval_policy"
+    id = Column(Integer, primary_key=True)
+    enabled = Column(Boolean, nullable=False, default=False)
+    revision = Column(Integer, nullable=False, default=0)
+    configuration_hash = Column(String(64), nullable=True)
+
+
+class AutoApprovalEnrollmentModel(Base):
+    __tablename__ = "auto_approval_enrollments"
+    job_id = Column(String(36), primary_key=True)
+    policy_revision = Column(Integer, nullable=False)
+
+
+class ActionApprovalAuditModel(Base):
+    __tablename__ = "action_approval_audit"
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    job_id = Column(String(36), nullable=False, index=True)
+    mode = Column(String(20), nullable=False)
+    policy_revision = Column(Integer, nullable=True)
+    configuration_hash = Column(String(64), nullable=True)
+    source_revision = Column(String(64), nullable=False)
+    proposal_hash = Column(String(64), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
 
 
 class IssueWatchModel(Base):
@@ -770,6 +806,13 @@ class SyncOperation(BaseModel):
     thought_id: Optional[int] = Field(default=None, gt=0)
     base_revision: Optional[str] = Field(default=None, min_length=64, max_length=64)
     fields: Optional[CaptureFields] = None
+    approval_policy_revision: Optional[int] = Field(default=None, gt=0, strict=True)
+
+    @model_validator(mode="after")
+    def policy_only_for_capture(self):
+        if self.approval_policy_revision is not None and self.kind != "create":
+            raise ValueError("Automatic approval enrollment is only valid for a new capture")
+        return self
 
 
 def begin_sync(db: Session):
@@ -807,7 +850,7 @@ def sync_snapshot(db: Session = Depends(get_db)):
     result = {
         "protocol": 1,
         "capabilities": ["thought_positions"] + (
-            ["thought_proposals", "action_proposals", "issue_plans"] if processing_enabled() else []),
+            ["thought_proposals", "action_proposals", "issue_plans", "auto_approval"] if processing_enabled() else []),
         "server_id": server_id,
         "thoughts": [sync_thought(thought, db) for thought in db.query(ThoughtModel).all()],
         "links": [Link.model_validate(link).model_dump() for link in db.query(LinkModel).all()],
@@ -826,6 +869,8 @@ def sync_operation(operation: SyncOperation, db: Session = Depends(get_db)):
     if str(operation.server_id) != server_id:
         raise HTTPException(status_code=409, detail={"code": "server_changed"})
     normalized = operation.model_dump(mode="json")
+    if operation.approval_policy_revision is None:
+        normalized.pop("approval_policy_revision")
     if operation.fields is not None:
         # Preserve hashes of v1 receipts: newly optional coordinates must not
         # appear as null defaults when replaying an older client's operation.
@@ -845,7 +890,7 @@ def sync_operation(operation: SyncOperation, db: Session = Depends(get_db)):
         thought = ThoughtModel(**operation.fields.writable_values())
         db.add(thought)
         db.flush()
-        queue_thought(thought, db, new=True)
+        queue_thought(thought, db, new=True, approval_policy_revision=operation.approval_policy_revision)
         result = {"thought": sync_thought(thought, db)}
     else:
         if operation.thought_id is None or operation.base_revision is None:
@@ -913,14 +958,21 @@ def invalidate_processing(thought_id: int, db: Session, current_revision: Option
     notices.update({"status": "stale"}, synchronize_session=False)
 
 
-def queue_thought(thought: ThoughtModel, db: Session, *, new: bool = False):
+def queue_thought(thought: ThoughtModel, db: Session, *, new: bool = False,
+                 approval_policy_revision: Optional[int] = None):
     revision = processing_revision(thought)
     existing = db.query(ProcessingJobModel).filter(ProcessingJobModel.thought_id == thought.id).first()
     invalidate_processing(thought.id, db, revision)
     if not processing_enabled() or (not new and existing is None):
         return
     if db.query(ProcessingJobModel).filter_by(thought_id=thought.id, source_revision=revision).first() is None:
-        db.add(ProcessingJobModel(thought_id=thought.id, source_revision=revision))
+        job = ProcessingJobModel(thought_id=thought.id, source_revision=revision)
+        db.add(job)
+        if new and approval_policy_revision is not None:
+            policy = auto_approval_status(db)
+            if policy["effective"] and policy["revision"] == approval_policy_revision:
+                db.flush()
+                db.add(AutoApprovalEnrollmentModel(job_id=job.id, policy_revision=approval_policy_revision))
 
 
 def current_processing_thought(job: ProcessingJobModel, db: Session):
@@ -934,6 +986,7 @@ def proposal_view(job: ProcessingJobModel, db: Session):
     from action_proposals import public_action
     thought = current_processing_thought(job, db)
     notice = db.get(ScheduledNoticeModel, job.id)
+    approval = latest_approval(job, db)
     return {
         "id": job.id, "thought_id": job.thought_id, "source_revision": job.source_revision,
         "status": job.status, "proposal_hash": job.proposal_hash,
@@ -947,6 +1000,7 @@ def proposal_view(job: ProcessingJobModel, db: Session):
         "error": job.error, "external_id": job.external_id,
         "notice_status": notice.status if notice else None,
         "notice_error": notice.error if notice else None,
+        "approval_mode": approval.mode if approval else None,
     }
 
 
@@ -970,9 +1024,14 @@ class ProposalDecision(BaseModel):
 @app.get("/processing/proposals", dependencies=[Depends(require_auth)])
 def list_proposals(db: Session = Depends(get_db)):
     jobs = db.query(ProcessingJobModel).filter(
-        ProcessingJobModel.status.notin_(["stale", "dismissed", "none"])
-    ).order_by(ProcessingJobModel.created_at.desc()).limit(100).all()
-    return {"proposals": [proposal_view(job, db) for job in jobs], "enabled": processing_enabled()}
+        ProcessingJobModel.status != "stale"
+    ).order_by(case((ProcessingJobModel.status.in_(
+        ["queued", "classifying", "proposed", "approved", "preparing", "sending", "failed", "uncertain"]), 0),
+        else_=1), ProcessingJobModel.created_at.desc()).limit(100).all()
+    records = [proposal_view(job, db) for job in jobs]
+    return {"proposals": [record for record in records if record["source"] is not None
+                          or record["status"] in ("done", "uncertain")], "enabled": processing_enabled(),
+            "capabilities": ["reconsider"], "auto_approval": auto_approval_status(db)}
 
 
 @app.get("/processing/status", dependencies=[Depends(require_auth)])
@@ -1025,6 +1084,12 @@ def decide_proposal(job_id: str, decision: ProposalDecision, db: Session, approv
     if approve:
         job.approved_at = utc_now().replace(tzinfo=None)
         job.available_at = job.approved_at
+        db.add(ActionApprovalAuditModel(job_id=job.id, mode="manual", source_revision=job.source_revision,
+                                        proposal_hash=job.proposal_hash))
+    else:
+        db.add(ActionApprovalAuditModel(job_id=job.id, mode="denied", source_revision=job.source_revision,
+                                        proposal_hash=job.proposal_hash))
+    db.flush()
     result = proposal_view(job, db)
     db.commit()
     return result
@@ -1048,6 +1113,150 @@ class RetryDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_revision: str = Field(min_length=64, max_length=64)
     proposal_hash: Optional[str] = Field(default=None, min_length=64, max_length=64)
+
+
+@app.post("/processing/proposals/{job_id}/reconsider",
+          dependencies=[Depends(require_auth), Depends(require_processing_actions)])
+def reconsider_processing(job_id: str, decision: RetryDecision, db: Session = Depends(get_db)):
+    begin_sync(db)
+    job = db.get(ProcessingJobModel, job_id)
+    if (job is None or job.status not in ("none", "dismissed") or job.approved_at is not None
+            or job.external_id is not None or job.source_revision != decision.source_revision
+            or job.proposal_hash != decision.proposal_hash or current_processing_thought(job, db) is None):
+        raise HTTPException(409, detail="Only the exact current unapproved consideration may be reconsidered")
+    record = {column.name: getattr(job, column.name) for column in ProcessingJobModel.__table__.columns}
+    record = {key: value.isoformat() if isinstance(value, datetime) else value for key, value in record.items()}
+    db.add(ProcessingReviewHistoryModel(id=job.id, thought_id=job.thought_id,
+                                       source_revision=job.source_revision, record=canonical_json(record)))
+    replacement = ProcessingJobModel(thought_id=job.thought_id, source_revision=job.source_revision,
+                                     created_at=job.created_at)
+    db.delete(job)
+    db.flush()
+    db.add(replacement)
+    db.flush()
+    result = proposal_view(replacement, db)
+    db.commit()
+    return result
+
+
+AUTO_APPROVAL_KINDS = {"family_task", "calendar_event", "budget_entry", "github_issue", "reminder"}
+
+
+def auto_approval_status(db: Session):
+    from action_proposals import configuration
+    policy = db.get(AutoApprovalPolicyModel, 1)
+    warning, fingerprint, kinds, destinations = None, None, [], []
+    try:
+        config = configuration()
+        public = {"timezone": config.get("timezone")}
+        for kind in sorted(AUTO_APPROVAL_KINDS & set(config)):
+            settings = config[kind]
+            values = {key: settings[key] for key in
+                      ("url", "calendar", "currency", "room_id", "user_id", "username") if key in settings}
+            for key in ("categories", "repositories", "accounts"):
+                if key in settings:
+                    values[key] = sorted(settings[key])
+            public[kind] = values
+            kinds.append(kind)
+            if kind == "github_issue":
+                destinations.append("GitHub issues: " + ", ".join(settings["repositories"]))
+            elif kind == "calendar_event":
+                destinations.append(f"Nextcloud: {settings['calendar']}, {len(settings['accounts'])} calendars")
+            else:
+                destinations.append({"family_task": "Family task board", "budget_entry": "Shared USD expense ledger",
+                                     "reminder": "Configured Matrix family inbox"}[kind])
+        fingerprint = hashlib.sha256(canonical_json(public).encode()).hexdigest()
+    except (OSError, ValueError, KeyError) as error:
+        warning = "Action configuration needs attention; automatic approvals are inactive"
+    enabled = bool(policy and policy.enabled)
+    effective = bool(enabled and fingerprint and kinds and policy.configuration_hash == fingerprint
+                     and processing_enabled() and is_auth_required())
+    if enabled and not effective and warning is None:
+        warning = "Destinations or processing settings changed; review and enable the policy again"
+    return {"enabled": enabled, "effective": effective, "revision": policy.revision if policy else 0,
+            "configuration_hash": fingerprint, "configured_kinds": kinds,
+            "scope": sorted(AUTO_APPROVAL_KINDS), "destinations": destinations, "warning": warning}
+
+
+class AutoApprovalDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    revision: int = Field(ge=0, strict=True)
+    configuration_hash: Optional[str] = Field(default=None, min_length=64, max_length=64)
+
+
+@app.get("/processing/auto-approval", dependencies=[Depends(require_auth)])
+def read_auto_approval(db: Session = Depends(get_db)):
+    return auto_approval_status(db)
+
+
+@app.post("/processing/auto-approval",
+          dependencies=[Depends(require_auth), Depends(require_processing_actions)])
+def set_auto_approval(decision: AutoApprovalDecision, db: Session = Depends(get_db)):
+    begin_sync(db)
+    status = auto_approval_status(db)
+    if decision.revision != status["revision"]:
+        raise HTTPException(409, detail="Automatic approval policy changed; refresh before deciding")
+    if decision.enabled and (not status["configured_kinds"] or not status["configuration_hash"]
+                             or decision.configuration_hash != status["configuration_hash"]):
+        raise HTTPException(409, detail="Review the current configured destinations before enabling")
+    policy = db.get(AutoApprovalPolicyModel, 1)
+    if policy is None:
+        policy = AutoApprovalPolicyModel(id=1, revision=0)
+        db.add(policy)
+    policy.enabled = decision.enabled
+    policy.revision += 1
+    policy.configuration_hash = status["configuration_hash"] if decision.enabled else None
+    db.flush()
+    result = auto_approval_status(db)
+    db.commit()
+    return result
+
+
+def latest_approval(job: ProcessingJobModel, db: Session):
+    return db.query(ActionApprovalAuditModel).filter_by(job_id=job.id).order_by(
+        ActionApprovalAuditModel.created_at.desc()).first()
+
+
+def maybe_auto_approve(job: ProcessingJobModel, db: Session):
+    from action_proposals import configuration, destination
+    enrollment = db.get(AutoApprovalEnrollmentModel, job.id)
+    if enrollment is None or job.status != "proposed" or current_processing_thought(job, db) is None:
+        return
+    policy = auto_approval_status(db)
+    proposal = json.loads(job.proposal)
+    if (not policy["effective"] or enrollment.policy_revision != policy["revision"]
+            or proposal["kind"] not in policy["configured_kinds"]
+            or proposal.get("destination") != destination(proposal, configuration())):
+        return
+    job.status, job.approved_at = "approved", utc_now().replace(tzinfo=None)
+    job.available_at = job.approved_at
+    db.add(ActionApprovalAuditModel(job_id=job.id, mode="automatic", policy_revision=policy["revision"],
+                                    configuration_hash=policy["configuration_hash"],
+                                    source_revision=job.source_revision, proposal_hash=job.proposal_hash))
+
+
+def automatic_configuration_current(job: ProcessingJobModel, db: Session):
+    approval = latest_approval(job, db)
+    if approval is None or approval.mode != "automatic":
+        return True
+    from action_proposals import configuration, destination
+    policy = auto_approval_status(db)
+    proposal = json.loads(job.proposal)
+    return bool(approval.configuration_hash and policy["configuration_hash"] == approval.configuration_hash
+            and proposal["kind"] in policy["configured_kinds"]
+            and proposal.get("destination") == destination(proposal, configuration()))
+
+
+def automatic_approval_current(job: ProcessingJobModel, db: Session):
+    if automatic_configuration_current(job, db):
+        return True
+    job.status, job.approved_at = "proposed", None
+    job.error = "Approved destinations changed; explicit review is required"
+    job.lease_token, job.lease_until = None, None
+    db.add(ActionApprovalAuditModel(job_id=job.id, mode="revoked", source_revision=job.source_revision,
+                                    proposal_hash=job.proposal_hash))
+    return False
 
 
 @app.post("/processing/proposals/{job_id}/retry",

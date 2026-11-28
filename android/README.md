@@ -22,6 +22,24 @@ normal capture into a status dashboard. Existing links and saved drawings are
 shown read-only; drawing/link creation and editing remain in the web app.
 Locked thoughts stay in place but can still have their text edited.
 
+New ready suggestions open the existing action review while the app is active,
+without interrupting typing or another dialog. **Approve action** authorizes the
+exact synced source/proposal; **Deny** persists the decision. Returning to the Void
+keeps suggestions pending without repeating their popup after restart. The review
+also explains queued, nonactionable, failed, denied and created states. **Reconsider**
+requeues only a current unapproved consideration, retaining its earlier audit and
+requiring a fresh decision; it never creates a task by itself.
+
+**More > Action preferences** contains the server-enforced automatic-approval
+toggle, default **OFF**. Enabling explicitly allows all configured proposal kinds:
+family todos, calendar events, USD expenses, GitHub issues and Matrix notices.
+The warning names the configured destinations. Only new captures stamped with the
+current policy epoch are eligible; existing pending/offline captures, edits,
+reconsiderations and older clients remain manual. Agent kickoff is always manual.
+Turning the policy off stops new grants, not delivery of already approved/scheduled
+actions. Changed destination configuration invalidates automatic grants before
+delivery. Deploy the updated backend before installing this 0.4.1 client.
+
 ## Build and install
 
 Use Android Studio with JDK 17, Android SDK platform 35 and build tools 35.0.0,

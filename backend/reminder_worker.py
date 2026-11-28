@@ -15,7 +15,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from action_integrations import ActionRouter, ApprovalChanged, DeliveryUncertain, IntegrationUnavailable
 from action_proposals import configuration
 from main import (ScheduledNoticeModel, ProcessingJobModel, begin_sync,
-                  current_processing_thought, utc_now, processing_enabled, SessionLocal, report_worker_health)
+                  current_processing_thought, utc_now, processing_enabled, SessionLocal, report_worker_health,
+                  automatic_configuration_current)
 
 
 class NoticeProcessor:
@@ -43,6 +44,11 @@ class NoticeProcessor:
                 db.commit()
                 return True
             proposal = json.loads(notice.proposal)
+            if not automatic_configuration_current(job, db):
+                notice.status = "uncertain" if notice.session_hash else "failed"
+                notice.error = "Approved destinations changed; no notice sent. Edit the thought for a new proposal."
+                db.commit()
+                return True
             try:
                 token = self.integrations.prepare(proposal)
             except (IntegrationUnavailable, ApprovalChanged, OSError):
@@ -71,6 +77,8 @@ class NoticeProcessor:
                 return True
             if job is None or current_processing_thought(job, db) is None:
                 notice.status, notice.error = "uncertain", "Thought changed during notification preparation"
+            elif not automatic_configuration_current(job, db):
+                notice.status, notice.error = "uncertain", "Approved destinations changed during notification preparation"
             else:
                 try:
                     notice.external_id = self.integrations.send_notice(proposal, token, notice_id)

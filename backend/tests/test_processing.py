@@ -11,7 +11,7 @@ import httpx
 from action_integrations import ActionRouter, ApprovalChanged
 from action_proposals import bind_destination
 from copilot_classifier import ClassificationError, validate_proposal
-from main import ScheduledNoticeModel, AgentPlanModel
+from main import ScheduledNoticeModel, AgentPlanModel, ProcessingReviewHistoryModel, ActionApprovalAuditModel
 from reminder_worker import NoticeProcessor
 from issue_plans import PlanProcessor
 
@@ -157,8 +157,158 @@ def test_non_actionable_and_existing_backlog_never_create_tasks(flow, monkeypatc
         "kind": "none", "title": "", "description": "", "due_at": None, "reason": "A reflection",
     })
     assert processor.run_once()
-    assert proposals(client) == []
+    assert proposals(client)[0]["status"] == "none"
+    assert proposals(client)[0]["action"] is None
+    assert proposals(client)[0]["proposal"]["reason"] == "A reflection"
     assert board.calls == []
+
+
+def test_reconsider_preserves_denial_audit_and_requires_a_new_decision(flow):
+    client, sessions, board, processor = flow
+    thought = create(client)
+    processor.run_once()
+    original = proposals(client)[0]
+    path = f"/processing/proposals/{original['id']}"
+    assert client.post(path + "/dismiss", json=decision(original)).status_code == 200
+    assert proposals(client)[0]["status"] == "dismissed"
+    assert client.post(path + "/reconsider", json=decision(original)).json()["status"] == "queued"
+    assert processor.run_once()
+    replacement = proposals(client)[0]
+    assert replacement["id"] != original["id"]
+    assert replacement["thought_id"] == thought["id"]
+    assert replacement["proposal_hash"] == original["proposal_hash"]
+    assert client.post(path + "/approve", json=decision(original)).status_code == 404
+    assert not processor.run_once() and board.calls == []
+    with sessions() as db:
+        history = db.get(ProcessingReviewHistoryModel, original["id"])
+        assert json.loads(history.record)["status"] == "dismissed"
+        assert db.query(ActionApprovalAuditModel).one().mode == "denied"
+
+
+def test_reconsider_none_does_not_edit_thought_or_accept_a_stale_source(flow):
+    client, sessions, board, processor = flow
+    thought = create(client)
+    processor.classifier = lambda *_: {"kind": "none", "title": "", "description": "",
+                                       "due_at": None, "reason": "Previously too vague"}
+    processor.run_once()
+    original = proposals(client)[0]
+    path = f"/processing/proposals/{original['id']}/reconsider"
+    assert client.post(path, json=dict(decision(original), source_revision="0" * 64)).status_code == 409
+    assert client.post(path, json=decision(original)).status_code == 200
+    assert next(t for t in client.get("/thoughts/").json() if t["id"] == thought["id"]) == thought
+    processor.classifier = lambda *_: dict(TASK)
+    processor.run_once()
+    assert proposals(client)[0]["status"] == "proposed"
+    assert not processor.run_once() and board.calls == []
+
+
+@pytest.fixture
+def auto_flow(flow, tmp_path, monkeypatch):
+    client, sessions, _, _ = flow
+    config = {
+        "timezone": "America/New_York", "family_task": {"url": "http://127.0.0.1:5123"},
+        "calendar_event": {"url": "http://127.0.0.1:8090", "calendar": "family", "accounts": {"test": "synthetic"}},
+        "budget_entry": {"url": "http://127.0.0.1:3000", "categories": ["Groceries"]},
+        "github_issue": {"repositories": ["ryanstephan42/mindVoid"]},
+        "reminder": {"url": "http://127.0.0.1:8123", "room_id": "!test:example", "user_id": "@test:example"},
+    }
+    path = tmp_path / "actions.json"
+    path.write_text(json.dumps(config))
+    path.chmod(0o600)
+    monkeypatch.setenv("MINDVOID_ACTION_CONFIG_FILE", str(path))
+
+    class Actions(ActionRouter):
+        def __init__(self):
+            super().__init__(config)
+            self.calls = []
+
+        def prepare(self, _proposal):
+            return "synthetic-session"
+
+        def send(self, proposal, _credential, action_id, _approved_at):
+            self.calls.append(proposal["kind"])
+            return "ryanstephan42/mindVoid#7" if proposal["kind"] == "github_issue" else action_id
+
+        def send_notice(self, _proposal, _token, _action_id):
+            self.calls.append("reminder")
+            return "synthetic-event"
+
+    actions = Actions()
+    processor = Processor(sessions=sessions, classifier=lambda *_: dict(TASK, due_at=None), integrations=actions)
+    return client, sessions, actions, processor, path, config
+
+
+def policy(client, enabled):
+    current = client.get("/processing/auto-approval").json()
+    response = client.post("/processing/auto-approval", json={
+        "enabled": enabled, "revision": current["revision"], "configuration_hash": current["configuration_hash"]})
+    assert response.status_code == 200
+    return response.json()
+
+
+def enrolled_capture(client, revision=None):
+    payload = {"operation_id": str(uuid.uuid4()), "server_id": client.get("/sync/snapshot").json()["server_id"],
+               "kind": "create", "fields": {"content": "fix budget app in task board"}}
+    if revision is not None:
+        payload["approval_policy_revision"] = revision
+    response = client.post("/sync/operations", json=payload)
+    assert response.status_code == 200
+    return response.json()["thought"]["id"]
+
+
+@pytest.mark.parametrize("kind", ["family_task", "calendar_event", "budget_entry", "github_issue", "reminder"])
+def test_opt_in_covers_all_kinds_but_never_old_or_untagged_backlog(auto_flow, kind):
+    client, sessions, actions, processor, _, _ = auto_flow
+    assert client.get("/processing/auto-approval").json()["enabled"] is False
+    old = enrolled_capture(client)
+    enabled = policy(client, True)
+    untagged = enrolled_capture(client)
+    future = enrolled_capture(client, enabled["revision"])
+    details = {
+        "calendar_event": {"start_at": "2099-12-01T12:00:00Z", "end_at": "2099-12-01T12:10:00Z",
+                           "timezone": "America/New_York", "location": ""},
+        "budget_entry": {"date": "2026-12-01", "amount": "1.00", "currency": "USD", "category": "Groceries"},
+        "github_issue": {"repository": "ryanstephan42/mindVoid"},
+        "reminder": {"timezone": "America/New_York"},
+    }
+    chosen = dict(TASK, kind=kind, due_at="2000-01-01T12:00:00Z" if kind == "reminder" else None)
+    if kind in details:
+        chosen["details"] = details[kind]
+    processor.classifier = lambda *_: dict(chosen)
+    for _ in range(3):
+        assert processor.run_once()
+    records = {p["thought_id"]: p for p in proposals(client)}
+    assert records[old]["status"] == records[untagged]["status"] == "proposed"
+    assert records[future]["status"] == "approved"
+    assert records[future]["approval_mode"] == "automatic"
+    assert actions.calls == []
+    assert processor.run_once()
+    if kind == "reminder":
+        assert NoticeProcessor(sessions, actions).run_once()
+    assert actions.calls == [kind]
+    assert not processor.run_once()
+    with sessions() as db:
+        assert db.query(AgentPlanModel).count() == 0
+
+
+def test_disable_and_changed_destinations_cannot_grant_new_automatic_actions(auto_flow):
+    client, sessions, actions, processor, path, config = auto_flow
+    first = policy(client, True)
+    enrolled_capture(client, first["revision"])
+    policy(client, False)
+    assert processor.run_once()
+    assert proposals(client)[0]["status"] == "proposed"
+    second = policy(client, True)
+    future = enrolled_capture(client, second["revision"])
+    processor.run_once()
+    config["github_issue"]["repositories"].append("allowed/new-destination")
+    path.write_text(json.dumps(config))
+    assert client.get("/processing/auto-approval").json()["effective"] is False
+    processor.run_once()
+    assert next(p for p in proposals(client) if p["thought_id"] == future)["status"] == "proposed"
+    assert actions.calls == []
+    with sessions() as db:
+        assert db.query(ActionApprovalAuditModel).filter_by(mode="revoked").count() == 1
 
 
 def test_ambiguous_task_response_or_restart_never_replays_post(flow):

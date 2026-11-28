@@ -247,7 +247,7 @@ def test_old_client_receipt_still_replays_after_spatial_capability_upgrade():
         identity = sync_snapshot(db)["server_id"]
         payload = SyncOperation(operation_id=uuid.uuid4(), server_id=identity, kind="create",
                                 fields={"content": "Accepted before upgrade"})
-        legacy = payload.model_dump(mode="json")
+        legacy = payload.model_dump(mode="json", exclude={"approval_policy_revision"})
         legacy["fields"] = {"content": "Accepted before upgrade", "title": None, "needs_action": False}
         thought = ThoughtModel(content="Accepted before upgrade")
         db.add(thought)

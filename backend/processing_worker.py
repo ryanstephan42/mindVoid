@@ -18,6 +18,7 @@ from main import (
     SessionLocal, begin_sync, canonical_json,
     current_processing_thought, family_task_payload, processing_enabled, utc_now,
     report_worker_health,
+    maybe_auto_approve, automatic_approval_current,
 )
 from action_proposals import configuration
 from action_integrations import ActionRouter, ApprovalChanged, IntegrationUnavailable, DeliveryUncertain
@@ -171,12 +172,19 @@ class Processor:
                         job.status = "none" if proposal["kind"] == "none" else "proposed"
                         job.attempts = 0
                         job.error = None
+                        maybe_auto_approve(job, db)
                     job.lease_token = None
                     job.lease_until = None
                 db.commit()
             return True
         with self.sessions() as db:
-            proposal = json.loads(db.get(ProcessingJobModel, job_id).proposal)
+            begin_sync(db)
+            job = db.get(ProcessingJobModel, job_id)
+            if not automatic_approval_current(job, db):
+                db.commit()
+                return True
+            proposal = json.loads(job.proposal)
+            db.commit()
         try:
             if self.integrations is not None:
                 credential = self.integrations.prepare(proposal)
@@ -217,6 +225,8 @@ class Processor:
                 return True
             if current_processing_thought(job, db) is None:
                 job.status = "stale"
+            elif not automatic_approval_current(job, db):
+                pass
             else:
                 # Hold the SQLite write lock during dispatch so edits/deletes cannot
                 # cross the final revision check and the approved external write.

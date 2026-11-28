@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
@@ -79,17 +80,20 @@ import kotlin.math.cos
 import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
+    private var active by mutableStateOf(false)
+    override fun onResume() { super.onResume(); active = true }
+    override fun onPause() { active = false; super.onPause() }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) { VoidHome(application as MindVoidApp) }
+            MaterialTheme(colorScheme = darkColorScheme()) { VoidHome(application as MindVoidApp, active) }
         }
         (application as MindVoidApp).sync()
     }
 }
 
 @Composable
-private fun VoidHome(app: MindVoidApp) {
+private fun VoidHome(app: MindVoidApp, active: Boolean) {
     val version by app.store.changes.collectAsState()
     val items = remember(version) { app.store.list() }
     val visible = items.filter { !it.deleted }
@@ -110,10 +114,46 @@ private fun VoidHome(app: MindVoidApp) {
     var settings by remember { mutableStateOf(false) }
     var proposals by remember { mutableStateOf(false) }
     var issuePlans by remember { mutableStateOf(false) }
+    var actionPreferences by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<InboxItem?>(null) }
     var resolving by remember { mutableStateOf<InboxItem?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
+        var interval = 5000L
+        while (true) {
+            delay(interval)
+            if (app.store.metadata("proposals") == null) continue
+            try {
+                withContext(Dispatchers.IO) {
+                    app.syncMutex.withLock {
+                        val connection = app.credentials.load() ?: throw java.io.IOException("Connect your server first")
+                        app.store.saveProposals(Api(connection).request("/processing/proposals"))
+                    }
+                }
+                interval = 5000L
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                app.store.proposalRefreshError(failure.message ?: "Suggested actions refresh failed")
+                interval = 30000L
+            }
+        }
+    }
+    LaunchedEffect(version, active, proposals, menu, search, details, editor, settings,
+        issuePlans, actionPreferences, deleting, resolving, error, draft.isNotBlank(), keyboardVisible) {
+        if (!active) return@LaunchedEffect
+        if (!proposals && (menu || search || details || editor != null || settings || issuePlans ||
+                actionPreferences || deleting != null || resolving != null || error != null ||
+                draft.isNotBlank() || keyboardVisible ||
+                app.store.metadata("proposal_refresh_error").orEmpty().isNotBlank())) return@LaunchedEffect
+        try {
+            if (app.store.consumeNewProposalPopup()) proposals = true
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            error = failure.message ?: "Could not show a new suggested action"
+        }
+    }
     val export = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) scope.launch {
             try {
@@ -175,6 +215,8 @@ private fun VoidHome(app: MindVoidApp) {
                         onClick = { menu = false; proposals = true })
                     DropdownMenuItem(text = { Text("Issue plans") },
                         onClick = { menu = false; issuePlans = true })
+                    DropdownMenuItem(text = { Text("Action preferences") },
+                        onClick = { menu = false; actionPreferences = true })
                     DropdownMenuItem(text = { Text("Export my thoughts") },
                         onClick = { menu = false; export.launch("mindvoid-void.json") })
                 }
@@ -197,14 +239,16 @@ private fun VoidHome(app: MindVoidApp) {
             val noticeAttention = notices != null && (!notices.optBoolean("recent") || notices.optString("status") != "running")
             val backup = processingStatus?.optJSONObject("backup")
             val backupAttention = backup != null && (!backup.optBoolean("recent") || backup.optString("status") != "ready")
-            val processingAttention = workerAttention || backupAttention || noticeAttention
+            val suggestionError = app.store.metadata("proposal_refresh_error").orEmpty()
+            val processingAttention = workerAttention || backupAttention || noticeAttention || suggestionError.isNotBlank()
             val attention = items.any { it.conflict != null } || listOf("error", "stopped", "expired", "rejected", "HTTP", "required")
                 .any { status.contains(it, ignoreCase = true) }
             if (attention || savedMap.warning != null || processingAttention) {
                 TextButton(onClick = {
                     if (processingAttention && !attention && savedMap.warning == null) proposals = true else details = true
                 }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                    Text(if (savedMap.warning != null) "Some drawings need attention"
+                    Text(if (suggestionError.isNotBlank() && !attention) "Suggestions need attention"
+                        else if (savedMap.warning != null) "Some drawings need attention"
                         else if (noticeAttention && !workerAttention && !attention) "Reminders need attention"
                         else if (backupAttention && !workerAttention && !attention) "Backups need attention"
                         else if (processingAttention && !attention) "Processing needs attention" else "Sync needs attention",
@@ -248,6 +292,7 @@ private fun VoidHome(app: MindVoidApp) {
                 item.position.y + dimensions.height / 2), 1f)
             focusedId = item.id; search = false; saveView(camera)
         }
+        if (actionPreferences) ActionPreferences(app) { actionPreferences = false }
     }
     if (details) {
         AlertDialog(onDismissRequest = { details = false }, title = { Text("Your thoughts stay here") },
@@ -355,7 +400,11 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
         title = { Text("Suggested family actions") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("Nothing is created without your approval. You can keep using the Void without deciding.")
+                Text("Approve or deny a suggestion, or return to the Void and decide later. " +
+                    "Automatic approval is off unless you explicitly enable it in Action preferences.")
+                app.store.metadata("proposal_refresh_error")?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, color = Color(0xFFFCA5A5))
+                }
                 app.store.metadata("processing_status")?.let(::JSONObject)?.optJSONObject("worker")?.let { worker ->
                     if (!worker.optBoolean("recent") || worker.optString("status") != "running") {
                         Text("Processing worker needs server attention.", color = Color(0xFFFCA5A5))
@@ -392,7 +441,16 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
                     record.optJSONObject("source")?.let {
                         Text("From: ${it.getString("content")}", maxLines = 4, modifier = Modifier.padding(top = 8.dp))
                     }
+                    if (record.isNull("source")) Text("Result from an earlier or deleted thought, not a current suggestion.")
+                    record.optJSONObject("proposal")?.optString("reason")?.let { Text(it) }
+                    action?.optJSONObject("destination")?.optString("label")?.let { Text("Destination: $it") }
+                    if (!record.isNull("external_id")) Text("Destination reference: ${record.getString("external_id")}")
+                    if (record.optString("approval_mode") == "automatic") Text("Approved by your opt-in automatic policy")
                     Text(when (status) {
+                        "queued" -> "Queued for consideration"
+                        "classifying" -> "Considering this thought"
+                        "none" -> "No action suggested; you can ask to reconsider"
+                        "dismissed" -> "Denied; no action will be created"
                         "proposed" -> "Awaiting your approval"
                         "approved", "preparing", "sending" -> "Approved; delivery pending"
                         "done" -> when (kind) {
@@ -413,7 +471,13 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
                         Row {
                             TextButton(enabled = !busy && proposalMatchesLocal(record, item),
                                 onClick = { refresh(record, "approve") }) { Text("Approve action") }
-                            TextButton(enabled = !busy, onClick = { refresh(record) }) { Text("Dismiss") }
+                            TextButton(enabled = !busy, onClick = { refresh(record) }) { Text("Deny") }
+                        }
+                        if (status in setOf("none", "dismissed") &&
+                            saved?.optJSONArray("capabilities")?.let { capabilities ->
+                                (0 until capabilities.length()).any { capabilities.optString(it) == "reconsider" }
+                            } == true) {
+                            TextButton(enabled = !busy, onClick = { refresh(record, "reconsider") }) { Text("Reconsider") }
                         }
                     }
                     if (status == "failed") TextButton(enabled = !busy,
@@ -444,6 +508,79 @@ private fun ProposalReview(app: MindVoidApp, onDismiss: () -> Unit) {
         },
         confirmButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Back to the Void") } },
         dismissButton = { TextButton(enabled = !busy, onClick = { refresh() }) { Text("Refresh") } })
+}
+
+@Composable
+private fun ActionPreferences(app: MindVoidApp, onDismiss: () -> Unit) {
+    var policy by remember { mutableStateOf(app.store.metadata("auto_approval")?.let(::JSONObject)) }
+    var busy by remember { mutableStateOf(false) }
+    var confirmEnable by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    fun refresh(enabled: Boolean? = null) {
+        scope.launch {
+            busy = true
+            error = null
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    app.syncMutex.withLock {
+                        val connection = app.credentials.load() ?: throw java.io.IOException("Connect your server first")
+                        val api = Api(connection)
+                        if (enabled == true) {
+                            check(SyncEngine(app.store, api).run()) { "Finish syncing existing captures before enabling." }
+                        }
+                        if (enabled == null) api.request("/processing/auto-approval") else {
+                            val reviewed = policy ?: throw java.io.IOException("Refresh the policy first")
+                            api.request("/processing/auto-approval", JSONObject()
+                                .put("enabled", enabled).put("revision", reviewed.getLong("revision"))
+                                .put("configuration_hash", reviewed.opt("configuration_hash") ?: JSONObject.NULL))
+                        }
+                    }
+                }
+                app.store.saveAutoApproval(result)
+                policy = result
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                error = failure.message ?: "Automatic approval policy could not be changed"
+            } finally { busy = false; confirmEnable = false }
+        }
+    }
+    LaunchedEffect(Unit) { refresh() }
+    AlertDialog(onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text(if (confirmEnable) "Enable automatic actions?" else "Action preferences") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("New suggestions pop up while the Void is active. Returning to the Void keeps them pending; " +
+                    "Deny records your decision. A dismissed popup is not shown repeatedly.")
+                Row {
+                    Checkbox(checked = policy?.optBoolean("enabled") == true,
+                        enabled = !busy && policy != null,
+                        onCheckedChange = { if (it) confirmEnable = true else refresh(false) })
+                    Text("Automatically approve future actions", Modifier.padding(top = 13.dp))
+                }
+                Text("Default OFF. Enabling this inbox policy can create family todos, calendar events, " +
+                    "USD expenses, GitHub issues and Matrix notices without individual approval.")
+                Text("Only new captures made after enablement on updated clients are eligible. " +
+                    "Existing pending thoughts, edits, reconsiderations and older clients remain manual. " +
+                    "Agent kickoff is always a separate manual approval.")
+                Text("Turning it off stops new automatic approvals. Already approved or scheduled actions may still deliver.")
+                policy?.optJSONArray("destinations")?.let { array ->
+                    for (index in 0 until array.length()) Text(array.getString(index), Modifier.padding(top = 8.dp))
+                }
+                policy?.let { if (!it.isNull("warning")) Text(it.getString("warning"), color = Color(0xFFFBBF24)) }
+                error?.let { Text(it, color = Color(0xFFFCA5A5)) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = { if (confirmEnable) refresh(true) else onDismiss() }) {
+                Text(if (confirmEnable) "Enable for future captures" else "Back to the Void")
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { if (confirmEnable) confirmEnable = false else refresh() }) {
+                Text(if (confirmEnable) "Keep off" else "Refresh")
+            }
+        })
 }
 
 @Composable

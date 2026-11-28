@@ -1,5 +1,27 @@
 # mindVoid
 
+### Proposal review and automatic approval
+
+Brief imperative work requests such as “fix budget app in task board” are family
+task proposals; they do not require a due date, repository or financial details.
+Reflections still remain nonactionable. The native 0.4.1 review shows consideration
+reasons and current states, automatically opens new ready suggestions once, and
+offers Approve, Deny and explicit Reconsider. Reconsider archives the prior review
+under its original ID and creates a new unapproved job without editing the thought
+or its position; old decision URLs cannot approve the replacement.
+
+Automatic approval is an authenticated server policy, default OFF. Its explicit
+opt-in covers all configured action kinds, never agent-plan kickoff. A capture
+must carry the active policy revision at creation to enroll; existing pending,
+offline, edited or reconsidered thoughts are not swept into the policy. Legacy
+clients without that stamp remain manual. Policy revisions reject stale setting
+writes, and public destination/configuration fingerprints bind automatic grants
+without storing connector secrets in the policy. Turning OFF prevents new grants;
+already approved/scheduled actions can still deliver. Destination changes block
+automatic delivery and require review. Approval/denial/revocation audit and prior
+considerations are SQLite tables included in consistent database backups. This
+upgrade adds tables without resetting existing thought, receipt or action data.
+
 **mindVoid** is a digital "thought dump" tool designed for capturing, connecting, and exploring ideas in an unstructured space. It provides a visual "void" where thoughts, notes, and reminders can float, allowing users to organize them naturally over time.
 
 ## 🌀 Concept

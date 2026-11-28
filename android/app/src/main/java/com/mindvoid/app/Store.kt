@@ -123,6 +123,10 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
                 put("dirty", 1)
             }
             if (id == null) {
+                metadata("auto_approval")?.let(::JSONObject)?.let { policy ->
+                    if (policy.getBoolean("effective")) fields.put("approval_policy_revision", policy.getLong("revision"))
+                }
+                values.put("local", fields.toString())
                 values.put("id", localId)
                 db.insertOrThrow("items", null, values)
             } else {
@@ -275,6 +279,9 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
                 payload.put("thought_id", local.serverId).put("base_revision", local.base!!.getString("revision"))
             }
             if (!local.deleted) payload.put("fields", operationFields(local.local))
+            if (kind == "create" && local.local.has("approval_policy_revision")) {
+                payload.put("approval_policy_revision", local.local.getLong("approval_policy_revision"))
+            }
             db.insertOrThrow("operations", null, ContentValues().apply {
                 put("id", operationId); put("item_id", local.id)
                 put("generation", local.generation); put("payload", payload.toString())
@@ -405,6 +412,44 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
         }
         db.execSQL("INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)",
             arrayOf("proposals", response.toString()))
+        response.optJSONObject("auto_approval")?.let { putAutoApproval(db, it) }
+            ?: db.delete("metadata", "key=?", arrayOf("auto_approval"))
+        putMetadata(db, "proposal_refresh_error", "")
+    }
+
+    private fun putAutoApproval(db: SQLiteDatabase, policy: JSONObject) {
+        policy.getBoolean("enabled"); policy.getBoolean("effective")
+        check(policy.getLong("revision") >= 0) { "Invalid automatic approval revision" }
+        if (!policy.isNull("configuration_hash")) {
+            check(policy.getString("configuration_hash").matches(Regex("[0-9a-f]{64}"))) {
+                "Invalid automatic approval destinations"
+            }
+        }
+        putMetadata(db, "auto_approval", policy.toString())
+    }
+
+    @Synchronized
+    fun saveAutoApproval(policy: JSONObject) = transaction { putAutoApproval(it, policy) }
+
+    @Synchronized
+    fun proposalRefreshError(message: String) = transaction { putMetadata(it, "proposal_refresh_error", message) }
+
+    @Synchronized
+    fun consumeNewProposalPopup(): Boolean {
+        val records = metadata("proposals")?.let(::JSONObject)?.optJSONArray("proposals") ?: return false
+        val seen = metadata("proposal_popups_seen")?.let(::JSONObject) ?: JSONObject()
+        val fresh = (0 until records.length()).map { records.getJSONObject(it) }.filter { record ->
+            record.getString("status") == "proposed" &&
+                proposalMatchesLocal(record, list().find { it.serverId == record.getLong("thought_id") })
+        }.map { record ->
+            "${record.getString("id")}:${record.getString("source_revision")}:${record.getString("proposal_hash")}"
+        }.filterNot { seen.has(it) }
+        if (fresh.isEmpty()) return false
+        transaction { db ->
+            fresh.forEach { seen.put(it, true) }
+            putMetadata(db, "proposal_popups_seen", seen.toString())
+        }
+        return true
     }
 
     @Synchronized

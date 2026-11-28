@@ -133,7 +133,7 @@ def bind_destination(proposal, config):
 
 
 def public_action(proposal):
-    if proposal is None:
+    if proposal is None or proposal["kind"] == "none":
         return None
     return {"kind": proposal["kind"], "title": proposal["title"], "description": proposal["description"],
             "due_at": proposal["due_at"], "details": proposal.get("details"),
