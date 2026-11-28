@@ -38,7 +38,15 @@ current policy epoch are eligible; existing pending/offline captures, edits,
 reconsiderations and older clients remain manual. Agent kickoff is always manual.
 Turning the policy off stops new grants, not delivery of already approved/scheduled
 actions. Changed destination configuration invalidates automatic grants before
-delivery. Deploy the updated backend before installing this 0.4.1 client.
+delivery. Deploy the action-capable backend before using these features.
+
+## Launcher icon
+
+The launcher mark is a sparse cluster of floating thought marks and stars over
+the dark Void, with a subtle depth arc. Native vectors support adaptive masks
+on Android 8+, a monochrome themed icon on Android 13+, and a layered legacy
+fallback. The artwork stays inside the central 66-dp adaptive safe circle.
+The 0.4.2 icon-only update does not change sync or require a server migration.
 
 ## Build and install
 
