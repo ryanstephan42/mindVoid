@@ -53,6 +53,20 @@ class SyncEngine(private val store: Store, private val api: Api) {
         // appear on the server but still have no server ID in our local item.
         val snapshot = api.request("/sync/snapshot")
         store.bindIdentity(snapshot)
+        store.pendingCompletedCleanup()?.let { pending ->
+            try {
+                store.acknowledgeCompletedCleanup(pending,
+                    api.request("/processing/completed/cleanup", pending.getJSONObject("payload")))
+            } catch (error: HttpFailure) {
+                if ((error.status == 409 && error.response.optJSONObject("detail")?.optString("code") == "cleanup_changed")
+                    || error.status == 404) {
+                    store.rejectCompletedCleanup(pending)
+                    store.acceptSnapshot(api.request("/sync/snapshot"))
+                    store.saveProposals(api.request("/processing/proposals"))
+                }
+                throw error
+            }
+        }
         repeat(100) {
             val operation = store.nextOperation()
             if (operation == null) {

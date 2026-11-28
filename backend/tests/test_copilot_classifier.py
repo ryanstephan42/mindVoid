@@ -1,9 +1,10 @@
 import json
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
 
-from copilot_classifier import ClassificationError, classify_thought, parse_response
+from copilot_classifier import ClassificationError, classify_thought, parse_response, date_context
 
 
 def response(proposal, *, requests=None):
@@ -28,6 +29,11 @@ def test_accepts_complete_task_or_non_actionable_result():
     none = {"kind": "none", "title": "", "description": "", "due_at": None,
             "reason": "A reflection, not a task"}
     assert parse_response(response(none)) == none
+    clarification = dict(none, kind="clarification", reason="What time should the appointment start?")
+    assert parse_response(response(clarification)) == clarification
+    assert parse_response(response(clarification), forced=True) == clarification
+    with pytest.raises(ClassificationError):
+        parse_response(response(none), forced=True)
 
 
 @pytest.mark.parametrize("output", [
@@ -40,6 +46,7 @@ def test_accepts_complete_task_or_non_actionable_result():
     response(task()).splitlines()[0],
     response(task(kind="none")),
     "not json",
+    response(task(kind="clarification")),
 ])
 def test_rejects_unsafe_or_incomplete_classifier_output(output):
     with pytest.raises(ClassificationError):
@@ -62,3 +69,15 @@ def test_invocation_disables_tools_and_does_not_forward_connector_secrets():
     with patch.dict("os.environ", {"TASKBOARD_PASSWORD": "synthetic", "MINDVOID_PASSWORD": "synthetic"}):
         with patch("copilot_classifier.subprocess.run", side_effect=invoke):
             assert classify_thought("", "Remember to renew library books")["kind"] == "family_task"
+
+
+def test_relative_dates_use_capture_day_in_new_york_across_month_boundary():
+    reference = datetime(2026, 11, 28, 2, tzinfo=timezone.utc)
+    context = date_context("Meet next Tuesday; on the 15th; tomorrow", reference, "America/New_York")
+    assert context["reference_local"].startswith("2026-11-27T21:00")
+    assert context["relative_date_hints"] == {
+        "next tuesday": "2026-12-01", "the 15th": "2026-12-15", "tomorrow": "2026-11-28"}
+    assert date_context("the 31st", datetime(2026, 4, 30, 12, tzinfo=timezone.utc),
+                        "America/New_York")["relative_date_hints"] == {"the 31st": "2026-05-31"}
+    assert date_context("the 15th of March 2027", reference,
+                        "America/New_York")["relative_date_hints"] == {}

@@ -4,11 +4,24 @@
 
 Brief imperative work requests such as “fix budget app in task board” are family
 task proposals; they do not require a due date, repository or financial details.
-Reflections still remain nonactionable. The native 0.4.1 review shows consideration
-reasons and current states, automatically opens new ready suggestions once, and
-offers Approve, Deny and explicit Reconsider. Reconsider archives the prior review
-under its original ID and creates a new unapproved job without editing the thought
-or its position; old decision URLs cannot approve the replacement.
+Reflections still remain nonactionable. Native 0.4.3 shows recommended actions on
+their thoughts, not in a generic popup/menu. Tap the indicator for exact review,
+Approve or Deny; tap the text to edit. Long-press for explicit **Force action**:
+reinterpretation archives the prior review and creates a new unapproved job
+without changing text or position. It never replays an approved/delivered/uncertain
+action or enrolls a forced thought in automatic approval. Old decision URLs cannot
+approve the replacement. Missing calendar times or expense details produce a
+clarification, not fabricated fields or a forced generic task. Relative dates use
+the immutable capture timestamp in America/New_York, including on retries.
+
+Confirmed creation/delivery adds a per-thought trash icon; the top-left trash
+selects all currently completed thoughts for confirmation. Scheduling a reminder
+does not complete it: actual notice delivery is required. Cleanup is one durable
+offline operation with an atomic server selection check against processing and
+full sync revisions. Racing edits prevent all deletion, and reused integer IDs
+cannot remove a new thought. External records, audit and receipts remain intact;
+only thoughts and their incident links are removed. The backend adds
+`processing_interpretations` without changing existing tables or resetting data.
 
 Automatic approval is an authenticated server policy, default OFF. Its explicit
 opt-in covers all configured action kinds, never agent-plan kickoff. A capture
@@ -72,8 +85,8 @@ Optional server processing considers every newly captured thought through the
 owner's installed, authenticated Copilot CLI, without tools. Concrete family
 tasks/reminders become proposals; reflections do not become forced tasks.
 **Nothing is written to the family task board without explicit approval of the
-exact current proposal.** Android exposes review under More > Suggested family
-actions, preserving the floating Void. Optional calendar events, USD expenses,
+exact current proposal or the user's explicit opt-in policy.** Android exposes
+review on each thought's indicator, preserving the floating Void. Optional calendar events, USD expenses,
 GitHub issues and scheduled Matrix notices use the same exact-approval gate.
 Copilot usage consumes the owner's allowance; coverage and
 future quota availability are not guaranteed.

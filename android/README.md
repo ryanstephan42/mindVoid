@@ -22,13 +22,26 @@ normal capture into a status dashboard. Existing links and saved drawings are
 shown read-only; drawing/link creation and editing remain in the web app.
 Locked thoughts stay in place but can still have their text edited.
 
-New ready suggestions open the existing action review while the app is active,
-without interrupting typing or another dialog. **Approve action** authorizes the
-exact synced source/proposal; **Deny** persists the decision. Returning to the Void
-keeps suggestions pending without repeating their popup after restart. The review
-also explains queued, nonactionable, failed, denied and created states. **Reconsider**
-requeues only a current unapproved consideration, retaining its earlier audit and
-requiring a fresh decision; it never creates a task by itself.
+Each thought has a small action indicator: a sparkle for a recommendation, a clock
+for processing/delivery, or an attention mark for missing details or a failure.
+Tap the indicator to review that thought's exact action and **Approve action** or
+**Deny**. Tapping the text still edits it. Suggestions never open a generic popup.
+Long-press the text for **Force action**, then confirm reinterpretation. This does
+not approve anything, replay a delivered/uncertain action or enable automatic
+approval. Missing critical details ask a focused question; edit the thought to
+answer. Imperative intent suggests todos, appointment dates suggest calendars,
+and actual spending with dollar amounts suggests expenses, without blind keyword
+routing. Relative dates use the fixed capture reference in America/New_York.
+
+A small trash can appears only after successful creation/delivery. A scheduled
+reminder is not completed until its notice is delivered. The top-left trash can
+removes the confirmed selection of all currently completed thoughts. Both removal
+controls confirm their scope and persist one guarded offline batch. The server
+validates every selected thought's source and full sync revision atomically before
+removing any; a racing edit restores the whole selection. External actions and
+their audit receipts are never undone. Drawings remain unchanged; incident links
+are removed with their thoughts. This requires the 0.4.3 backend's additive
+interpretation table and thought-action/cleanup endpoints.
 
 **More > Action preferences** contains the server-enforced automatic-approval
 toggle, default **OFF**. Enabling explicitly allows all configured proposal kinds:
@@ -176,12 +189,12 @@ After such a restore, stop sync, rotate the database's sync identity with a deli
 administrative migration, and reconcile exports before allowing clients to reconnect.
 Normal server restarts retain identity/receipts and need no reconciliation.
 
-## Suggested family actions (0.3.0)
+## Thought actions
 
 With server processing enabled, new captures are considered by the owner's
-authenticated server Copilot CLI. Open **More > Suggested family actions** to
-review the source and exact proposed task. Approve or dismiss there; no approval
-dialog interrupts capture. Reflections need not produce a task. Approval requires
+authenticated server Copilot CLI. Tap a thought's action indicator to review the
+source and exact proposal. Approve or deny there; no approval dialog interrupts
+capture. Reflections need not produce a task. Approval requires
 an unchanged, fully synced local thought and the exact server proposal revision.
 Offline decisions are not queued; refresh after reconnecting. Sync errors do not
 discard captured thoughts or the previous proposal cache.

@@ -277,6 +277,12 @@ class AutoApprovalPolicyModel(Base):
     configuration_hash = Column(String(64), nullable=True)
 
 
+class ProcessingInterpretationModel(Base):
+    __tablename__ = "processing_interpretations"
+    job_id = Column(String(36), primary_key=True)
+    forced = Column(Boolean, nullable=False, default=False)
+
+
 class AutoApprovalEnrollmentModel(Base):
     __tablename__ = "auto_approval_enrollments"
     job_id = Column(String(36), primary_key=True)
@@ -946,7 +952,7 @@ def processing_revision(thought: ThoughtModel) -> str:
 def invalidate_processing(thought_id: int, db: Session, current_revision: Optional[str] = None):
     query = db.query(ProcessingJobModel).filter(
         ProcessingJobModel.thought_id == thought_id,
-        ProcessingJobModel.status.in_(["queued", "classifying", "proposed", "approved", "preparing", "failed"]),
+        ProcessingJobModel.status.in_(["queued", "classifying", "proposed", "approved", "preparing", "failed", "needs_details"]),
     )
     if current_revision is not None:
         query = query.filter(ProcessingJobModel.source_revision != current_revision)
@@ -1001,7 +1007,28 @@ def proposal_view(job: ProcessingJobModel, db: Session):
         "notice_status": notice.status if notice else None,
         "notice_error": notice.error if notice else None,
         "approval_mode": approval.mode if approval else None,
+        "completed": processing_action_completed(job, db),
+        "forced": bool((mode := db.get(ProcessingInterpretationModel, job.id)) and mode.forced),
     }
+
+
+def processing_action_completed(job: ProcessingJobModel, db: Session):
+    if (job.status != "done" or not job.external_id or not job.proposal
+            or current_processing_thought(job, db) is None):
+        return False
+    kind = json.loads(job.proposal)["kind"]
+    if kind not in AUTO_APPROVAL_KINDS:
+        return False
+    if kind == "reminder":
+        notice = db.get(ScheduledNoticeModel, job.id)
+        return notice is not None and notice.status == "done" and bool(notice.external_id)
+    return True
+
+
+def thought_completed(thought: ThoughtModel, db: Session):
+    jobs = db.query(ProcessingJobModel).filter_by(
+        thought_id=thought.id, source_revision=processing_revision(thought)).all()
+    return bool(jobs) and all(processing_action_completed(job, db) for job in jobs)
 
 
 def family_task_payload(proposal: dict):
@@ -1027,11 +1054,27 @@ def list_proposals(db: Session = Depends(get_db)):
         ProcessingJobModel.status != "stale"
     ).order_by(case((ProcessingJobModel.status.in_(
         ["queued", "classifying", "proposed", "approved", "preparing", "sending", "failed", "uncertain"]), 0),
-        else_=1), ProcessingJobModel.created_at.desc()).limit(100).all()
+        else_=1), ProcessingJobModel.created_at.desc()).all()
     records = [proposal_view(job, db) for job in jobs]
-    return {"proposals": [record for record in records if record["source"] is not None
-                          or record["status"] in ("done", "uncertain")], "enabled": processing_enabled(),
-            "capabilities": ["reconsider"], "auto_approval": auto_approval_status(db)}
+    current = [record for record in records if record["source"] is not None]
+    history = [record for record in records if record["source"] is None
+               and record["status"] in ("done", "uncertain")][:100]
+    by_source = {(job.thought_id, job.source_revision): job for job in jobs}
+    states = []
+    for thought in db.query(ThoughtModel).all():
+        revision = processing_revision(thought)
+        job = by_source.get((thought.id, revision))
+        states.append({
+            "thought_id": thought.id, "source_revision": revision,
+            "source": {"title": thought.title, "content": thought.content,
+                       "needs_action": thought.needs_action,
+                       "created_at": Thought.model_validate(thought).model_dump(mode="json")["created_at"]},
+            "job_id": job.id if job else None, "status": job.status if job else "unconsidered",
+            "completed": thought_completed(thought, db),
+        })
+    return {"proposals": current + history, "enabled": processing_enabled(),
+            "thought_states": states, "capabilities": ["reconsider", "thought_actions"],
+            "auto_approval": auto_approval_status(db)}
 
 
 @app.get("/processing/status", dependencies=[Depends(require_auth)])
@@ -1124,8 +1167,19 @@ def reconsider_processing(job_id: str, decision: RetryDecision, db: Session = De
             or job.external_id is not None or job.source_revision != decision.source_revision
             or job.proposal_hash != decision.proposal_hash or current_processing_thought(job, db) is None):
         raise HTTPException(409, detail="Only the exact current unapproved consideration may be reconsidered")
+    replacement = replace_consideration(job, db)
+    result = proposal_view(replacement, db)
+    db.commit()
+    return result
+
+
+def replace_consideration(job: ProcessingJobModel, db: Session):
     record = {column.name: getattr(job, column.name) for column in ProcessingJobModel.__table__.columns}
     record = {key: value.isoformat() if isinstance(value, datetime) else value for key, value in record.items()}
+    mode = db.get(ProcessingInterpretationModel, job.id)
+    record["forced"] = bool(mode and mode.forced)
+    if mode is not None:
+        db.delete(mode)
     db.add(ProcessingReviewHistoryModel(id=job.id, thought_id=job.thought_id,
                                        source_revision=job.source_revision, record=canonical_json(record)))
     replacement = ProcessingJobModel(thought_id=job.thought_id, source_revision=job.source_revision,
@@ -1134,7 +1188,85 @@ def reconsider_processing(job_id: str, decision: RetryDecision, db: Session = De
     db.flush()
     db.add(replacement)
     db.flush()
-    result = proposal_view(replacement, db)
+    return replacement
+
+
+class ThoughtActionDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_revision: str = Field(min_length=64, max_length=64)
+
+
+@app.post("/processing/thoughts/{thought_id}/force",
+          dependencies=[Depends(require_auth), Depends(require_processing_actions)])
+def force_thought_action(thought_id: int, decision: ThoughtActionDecision, db: Session = Depends(get_db)):
+    begin_sync(db)
+    thought = db.get(ThoughtModel, thought_id)
+    if thought is None or processing_revision(thought) != decision.source_revision:
+        raise HTTPException(409, detail="Thought changed; force only the exact current thought")
+    job = db.query(ProcessingJobModel).filter_by(
+        thought_id=thought_id, source_revision=decision.source_revision).first()
+    if job is not None:
+        if (job.status not in ("queued", "classifying", "proposed", "none", "needs_details", "dismissed", "failed", "stale")
+                or job.approved_at is not None or job.external_id is not None):
+            raise HTTPException(409, detail="Approved, delivered or uncertain actions cannot be forced or replayed")
+        job = replace_consideration(job, db)
+    else:
+        job = ProcessingJobModel(thought_id=thought_id, source_revision=decision.source_revision)
+        db.add(job)
+        db.flush()
+    db.add(ProcessingInterpretationModel(job_id=job.id, forced=True))
+    db.flush()
+    result = proposal_view(job, db)
+    db.commit()
+    return result
+
+
+class CompletedThoughtSelection(ThoughtActionDecision):
+    thought_id: int = Field(gt=0, strict=True)
+    base_revision: str = Field(min_length=64, max_length=64)
+
+
+class CompletedThoughtCleanup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    operation_id: uuid.UUID
+    server_id: uuid.UUID
+    selections: list[CompletedThoughtSelection] = Field(min_length=1)
+
+
+@app.post("/processing/completed/cleanup", dependencies=[Depends(require_auth)])
+def cleanup_completed_thoughts(request: CompletedThoughtCleanup, db: Session = Depends(get_db)):
+    identity = begin_sync(db)
+    if str(request.server_id) != identity:
+        raise HTTPException(409, detail={"code": "server_changed"})
+    normalized = {"kind": "completed_cleanup", **request.model_dump(mode="json")}
+    request_hash = hashlib.sha256(canonical_json(normalized).encode()).hexdigest()
+    receipt = db.get(SyncReceiptModel, str(request.operation_id))
+    if receipt is not None:
+        if receipt.request_hash != request_hash:
+            raise HTTPException(409, detail={"code": "operation_id_reused"})
+        result = json.loads(receipt.response)
+        db.commit()
+        return result
+    if len({entry.thought_id for entry in request.selections}) != len(request.selections):
+        raise HTTPException(422, detail="Completed selection contains duplicate thoughts")
+    selected = []
+    for entry in request.selections:
+        thought = db.get(ThoughtModel, entry.thought_id)
+        if (thought is None or processing_revision(thought) != entry.source_revision
+                or sync_thought(thought, db)["revision"] != entry.base_revision
+                or not thought_completed(thought, db)):
+            raise HTTPException(409, detail={"code": "cleanup_changed",
+                                           "message": "Completed thoughts changed; nothing was removed"})
+        selected.append(thought)
+    for thought in selected:
+        db.query(LinkModel).filter(
+            (LinkModel.source_id == thought.id) | (LinkModel.target_id == thought.id)).delete()
+        invalidate_processing(thought.id, db)
+        db.delete(thought)
+    db.flush()
+    result = {"deleted_ids": [entry.thought_id for entry in request.selections]}
+    db.add(SyncReceiptModel(operation_id=str(request.operation_id), request_hash=request_hash,
+                            response=canonical_json(result)))
     db.commit()
     return result
 

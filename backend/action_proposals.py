@@ -117,7 +117,7 @@ def destination(proposal, config):
 
 
 def bind_destination(proposal, config):
-    if proposal["kind"] == "none":
+    if proposal["kind"] in ("none", "clarification"):
         return proposal
     result = dict(proposal, destination=destination(proposal, config))
     if result["kind"] == "budget_entry":
@@ -133,7 +133,7 @@ def bind_destination(proposal, config):
 
 
 def public_action(proposal):
-    if proposal is None or proposal["kind"] == "none":
+    if proposal is None or proposal["kind"] in ("none", "clarification"):
         return None
     return {"kind": proposal["kind"], "title": proposal["title"], "description": proposal["description"],
             "due_at": proposal["due_at"], "details": proposal.get("details"),

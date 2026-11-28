@@ -46,7 +46,7 @@ def flow(auth_client, monkeypatch):
     sessions = sessionmaker(bind=db.bind, autoflush=False)
     dependency.close()
     board = Board()
-    processor = Processor(sessions=sessions, classifier=lambda *_: dict(TASK), taskboard=board)
+    processor = Processor(sessions=sessions, classifier=lambda *_, **__: dict(TASK), taskboard=board)
     return auth_client, sessions, board, processor
 
 
@@ -124,7 +124,7 @@ def test_classifier_completion_cannot_publish_stale_thought(flow):
     client, sessions, board, _ = flow
     thought = create(client)
 
-    def classify(*_):
+    def classify(*_, **__):
         client.put(f"/thoughts/{thought['id']}", json={"content": "Changed during classification"})
         return dict(TASK)
 
@@ -153,7 +153,7 @@ def test_non_actionable_and_existing_backlog_never_create_tasks(flow, monkeypatc
     client.put(f"/thoughts/{old['id']}", json={"content": "Old thought edited"})
     assert proposals(client) == []
     create(client)
-    processor = Processor(sessions=sessions, taskboard=board, classifier=lambda *_: {
+    processor = Processor(sessions=sessions, taskboard=board, classifier=lambda *_, **__: {
         "kind": "none", "title": "", "description": "", "due_at": None, "reason": "A reflection",
     })
     assert processor.run_once()
@@ -188,7 +188,7 @@ def test_reconsider_preserves_denial_audit_and_requires_a_new_decision(flow):
 def test_reconsider_none_does_not_edit_thought_or_accept_a_stale_source(flow):
     client, sessions, board, processor = flow
     thought = create(client)
-    processor.classifier = lambda *_: {"kind": "none", "title": "", "description": "",
+    processor.classifier = lambda *_, **__: {"kind": "none", "title": "", "description": "",
                                        "due_at": None, "reason": "Previously too vague"}
     processor.run_once()
     original = proposals(client)[0]
@@ -196,10 +196,160 @@ def test_reconsider_none_does_not_edit_thought_or_accept_a_stale_source(flow):
     assert client.post(path, json=dict(decision(original), source_revision="0" * 64)).status_code == 409
     assert client.post(path, json=decision(original)).status_code == 200
     assert next(t for t in client.get("/thoughts/").json() if t["id"] == thought["id"]) == thought
-    processor.classifier = lambda *_: dict(TASK)
+    processor.classifier = lambda *_, **__: dict(TASK)
     processor.run_once()
     assert proposals(client)[0]["status"] == "proposed"
     assert not processor.run_once() and board.calls == []
+
+
+def test_force_replaces_pending_decision_with_explicit_fixed_reference(flow):
+    client, sessions, board, processor = flow
+    thought = create(client)
+    processor.run_once()
+    original = proposals(client)[0]
+    path = f"/processing/thoughts/{thought['id']}/force"
+    assert client.post(path, json={"source_revision": "0" * 64}).status_code == 409
+    replacement = client.post(path, json={"source_revision": original["source_revision"]}).json()
+    assert replacement["id"] != original["id"] and replacement["forced"]
+    contexts = []
+
+    def interpret(_title, _content, **context):
+        contexts.append(context)
+        return {"kind": "clarification", "title": "", "description": "", "due_at": None,
+                "reason": "What time should this appointment start and end?"}
+
+    processor.classifier = interpret
+    assert processor.run_once()
+    result = proposals(client)[0]
+    assert result["status"] == "needs_details" and result["action"] is None
+    assert contexts[0]["forced"]
+    assert contexts[0]["reference_time"].isoformat().startswith(thought["created_at"].rstrip("Z"))
+    assert client.post(f"/processing/proposals/{original['id']}/approve",
+                       json=decision(original)).status_code == 404
+    assert client.post(f"/processing/proposals/{result['id']}/approve",
+                       json=decision(result)).status_code == 409
+    assert board.calls == []
+    with sessions() as db:
+        assert json.loads(db.get(ProcessingReviewHistoryModel, original["id"]).record)["status"] == "proposed"
+
+
+def test_rejected_classifier_output_retries_with_same_forced_capture_reference(flow):
+    client, sessions, board, processor = flow
+    thought = create(client)
+    original = proposals(client)[0]
+    replacement = client.post(f"/processing/thoughts/{thought['id']}/force",
+                              json={"source_revision": original["source_revision"]}).json()
+    contexts = []
+
+    def classify(_title, _content, **context):
+        contexts.append(context)
+        if len(contexts) == 1:
+            raise ClassificationError("Invalid model output rejected")
+        return {"kind": "clarification", "title": "", "description": "", "due_at": None,
+                "reason": "What action should this thought request?"}
+
+    processor.classifier = classify
+    processor.run_once()
+    with sessions() as db:
+        job = db.get(ProcessingJobModel, replacement["id"])
+        assert job.status == "queued" and job.attempts == 1 and job.approved_at is None
+        job.available_at = now() - timedelta(seconds=1)
+        db.commit()
+    assert Processor(sessions=sessions, classifier=classify, taskboard=board).run_once()
+    assert contexts[0] == contexts[1] and contexts[1]["forced"]
+    assert proposals(client)[0]["status"] == "needs_details" and board.calls == []
+
+
+def test_force_can_reconsider_unapproved_revision_restored_after_an_edit(flow):
+    client, _, board, processor = flow
+    thought = create(client)
+    processor.run_once()
+    original = proposals(client)[0]
+    client.put(f"/thoughts/{thought['id']}", json={"content": "A different thought"})
+    client.put(f"/thoughts/{thought['id']}", json={"content": thought["content"]})
+    response = client.post(f"/processing/thoughts/{thought['id']}/force",
+                           json={"source_revision": original["source_revision"]})
+    assert response.status_code == 200 and response.json()["id"] != original["id"]
+    processor.run_once()
+    assert proposals(client)[0]["status"] == "proposed" and board.calls == []
+
+
+@pytest.mark.parametrize("status", ["approved", "preparing", "sending", "done", "uncertain", "failed"])
+def test_force_never_replays_an_approved_or_uncertain_action(flow, status):
+    client, sessions, board, processor = flow
+    thought = create(client)
+    processor.run_once()
+    proposal = proposals(client)[0]
+    client.post(f"/processing/proposals/{proposal['id']}/approve", json=decision(proposal))
+    with sessions() as db:
+        db.get(ProcessingJobModel, proposal["id"]).status = status
+        db.commit()
+    assert client.post(f"/processing/thoughts/{thought['id']}/force",
+                       json={"source_revision": proposal["source_revision"]}).status_code == 409
+    assert board.calls == []
+
+
+def test_recommendations_and_states_are_not_lost_at_old_review_limit(flow):
+    client, _, _, processor = flow
+    first = create(client)
+    for _ in range(100):
+        create(client)
+    processor.run_once()
+    response = client.get("/processing/proposals").json()
+    assert len(response["thought_states"]) == 101
+    assert next(item for item in response["proposals"] if item["thought_id"] == first["id"])["status"] == "proposed"
+
+
+def complete_task(client, processor):
+    thought = create(client)
+    processor.run_once()
+    proposal = next(p for p in proposals(client) if p["thought_id"] == thought["id"])
+    assert client.post(f"/processing/proposals/{proposal['id']}/approve",
+                       json=decision(proposal)).status_code == 200
+    assert processor.run_once()
+    return thought
+
+
+def cleanup_request(client, ids):
+    snapshot = client.get("/sync/snapshot").json()
+    states = {s["thought_id"]: s for s in client.get("/processing/proposals").json()["thought_states"]}
+    copies = {t["id"]: t for t in snapshot["thoughts"]}
+    return {"server_id": snapshot["server_id"], "operation_id": str(uuid.uuid4()),
+            "selections": [{"thought_id": id_, "source_revision": states[id_]["source_revision"],
+                            "base_revision": copies[id_]["revision"]} for id_ in ids]}
+
+
+def test_completed_cleanup_is_atomic_receipted_and_preserves_external_audit(flow):
+    client, sessions, board, processor = flow
+    first, second = complete_task(client, processor), complete_task(client, processor)
+    keep = create(client)
+    client.post("/links/", json={"source_id": first["id"], "target_id": keep["id"]})
+    request = cleanup_request(client, [first["id"], second["id"]])
+    client.put(f"/thoughts/{second['id']}", json={"x_pos": 42})
+    assert client.post("/processing/completed/cleanup", json=request).status_code == 409
+    assert len(client.get("/thoughts/").json()) == 3 and len(client.get("/links/").json()) == 1
+    request = cleanup_request(client, [first["id"], second["id"]])
+    response = client.post("/processing/completed/cleanup", json=request)
+    assert response.status_code == 200
+    assert client.post("/processing/completed/cleanup", json=request).json() == response.json()
+    assert [t["id"] for t in client.get("/thoughts/").json()] == [keep["id"]]
+    assert client.get("/links/").json() == [] and len(board.calls) == 2
+    with sessions() as db:
+        assert db.query(ProcessingJobModel).filter_by(status="done").count() == 2
+        assert db.query(ActionApprovalAuditModel).count() == 2
+
+
+def test_completed_cleanup_cannot_remove_reused_identity(flow):
+    client, _, board, processor = flow
+    old = complete_task(client, processor)
+    request = cleanup_request(client, [old["id"]])
+    assert client.post("/processing/completed/cleanup", json=request).status_code == 200
+    new = create(client)
+    assert new["id"] == old["id"]
+    assert client.post("/processing/completed/cleanup", json=request).status_code == 200
+    request["operation_id"] = str(uuid.uuid4())
+    assert client.post("/processing/completed/cleanup", json=request).status_code == 409
+    assert client.get("/thoughts/").json() == [new] and len(board.calls) == 1
 
 
 @pytest.fixture
@@ -234,7 +384,7 @@ def auto_flow(flow, tmp_path, monkeypatch):
             return "synthetic-event"
 
     actions = Actions()
-    processor = Processor(sessions=sessions, classifier=lambda *_: dict(TASK, due_at=None), integrations=actions)
+    processor = Processor(sessions=sessions, classifier=lambda *_, **__: dict(TASK, due_at=None), integrations=actions)
     return client, sessions, actions, processor, path, config
 
 
@@ -256,6 +406,35 @@ def enrolled_capture(client, revision=None):
     return response.json()["thought"]["id"]
 
 
+def test_force_excludes_even_enrolled_future_capture_from_automatic_approval(auto_flow):
+    client, _, actions, processor, _, _ = auto_flow
+    current = policy(client, True)
+    id_ = enrolled_capture(client, current["revision"])
+    original = proposals(client)[0]
+    assert client.post(f"/processing/thoughts/{id_}/force",
+                       json={"source_revision": original["source_revision"]}).status_code == 200
+    processor.run_once()
+    assert proposals(client)[0]["status"] == "proposed" and actions.calls == []
+
+
+def test_scheduled_reminder_is_completed_only_after_confirmed_delivery(auto_flow):
+    client, sessions, actions, processor, _, _ = auto_flow
+    processor.classifier = lambda *_, **__: dict(
+        TASK, kind="reminder", due_at=(now() - timedelta(seconds=1)).isoformat() + "Z",
+        details={"timezone": "America/New_York"})
+    thought = create(client)
+    processor.run_once()
+    proposal = proposals(client)[0]
+    client.post(f"/processing/proposals/{proposal['id']}/approve", json=decision(proposal))
+    processor.run_once()
+    assert proposals(client)[0]["status"] == "done" and not proposals(client)[0]["completed"]
+    request = cleanup_request(client, [thought["id"]])
+    assert client.post("/processing/completed/cleanup", json=request).status_code == 409
+    assert NoticeProcessor(sessions, actions).run_once()
+    assert proposals(client)[0]["completed"]
+    assert client.post("/processing/completed/cleanup", json=request).status_code == 200
+
+
 @pytest.mark.parametrize("kind", ["family_task", "calendar_event", "budget_entry", "github_issue", "reminder"])
 def test_opt_in_covers_all_kinds_but_never_old_or_untagged_backlog(auto_flow, kind):
     client, sessions, actions, processor, _, _ = auto_flow
@@ -274,7 +453,7 @@ def test_opt_in_covers_all_kinds_but_never_old_or_untagged_backlog(auto_flow, ki
     chosen = dict(TASK, kind=kind, due_at="2000-01-01T12:00:00Z" if kind == "reminder" else None)
     if kind in details:
         chosen["details"] = details[kind]
-    processor.classifier = lambda *_: dict(chosen)
+    processor.classifier = lambda *_, **__: dict(chosen)
     for _ in range(3):
         assert processor.run_once()
     records = {p["thought_id"]: p for p in proposals(client)}
@@ -425,7 +604,7 @@ def test_scheduled_notice_recovers_lost_response_with_same_transaction_and_sessi
             return event
 
     matrix = Matrix()
-    worker = Processor(sessions=sessions, classifier=lambda *_: dict(proposal), integrations=matrix)
+    worker = Processor(sessions=sessions, classifier=lambda *_, **__: dict(proposal), integrations=matrix)
     create(client)
     worker.run_once()
     suggested = proposals(client)[0]

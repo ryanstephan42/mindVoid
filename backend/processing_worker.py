@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 from copilot_classifier import ClassificationError, classify_thought, validate_proposal
 from main import (
-    ProcessingJobModel, ScheduledNoticeModel, IssueWatchModel, WorkerHealthModel,
+    ProcessingJobModel, ProcessingInterpretationModel, ScheduledNoticeModel, IssueWatchModel, WorkerHealthModel,
     SessionLocal, begin_sync, canonical_json,
     current_processing_thought, family_task_payload, processing_enabled, utc_now,
     report_worker_health,
@@ -128,7 +128,9 @@ class Processor:
             job.lease_token = token
             job.lease_until = timestamp + timedelta(seconds=180)
             job.attempts += 1
-            result = (job.id, token, work, thought.title or "", thought.content)
+            mode = db.get(ProcessingInterpretationModel, job.id)
+            result = (job.id, token, work, thought.title or "", thought.content,
+                      thought.created_at.replace(tzinfo=timezone.utc), bool(mode and mode.forced))
             db.commit()
             return result
 
@@ -151,10 +153,11 @@ class Processor:
         work = self.claim()
         if work is None:
             return False
-        job_id, token, kind, title, content = work
+        job_id, token, kind, title, content, reference, forced = work
         if kind == "classify":
             try:
-                proposal = validate_proposal(self.classifier(title, content))
+                proposal = validate_proposal(self.classifier(
+                    title, content, reference_time=reference, forced=forced), forced=forced)
                 if self.integrations is not None:
                     proposal = self.integrations.bind(proposal)
             except (ClassificationError, IntegrationUnavailable) as error:
@@ -169,7 +172,8 @@ class Processor:
                     else:
                         job.proposal = canonical_json(proposal)
                         job.proposal_hash = hashlib.sha256(job.proposal.encode()).hexdigest()
-                        job.status = "none" if proposal["kind"] == "none" else "proposed"
+                        job.status = {"none": "none", "clarification": "needs_details"}.get(
+                            proposal["kind"], "proposed")
                         job.attempts = 0
                         job.error = None
                         maybe_auto_approve(job, db)

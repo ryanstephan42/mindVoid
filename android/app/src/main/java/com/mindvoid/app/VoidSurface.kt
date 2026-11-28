@@ -17,6 +17,8 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,6 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -45,6 +48,8 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -127,13 +132,15 @@ fun VoidSurface(
     items: List<InboxItem>, map: SavedMap, camera: VoidCamera, size: Size,
     nodeSizes: MutableMap<String, Size>, focusedId: String?, modifier: Modifier = Modifier,
     onCamera: (VoidCamera) -> Unit, onCameraSaved: (VoidCamera) -> Unit,
-    onEdit: (InboxItem) -> Unit, onMove: (InboxItem, ThoughtPosition) -> Unit, onSpaceTap: () -> Unit
+    onEdit: (InboxItem) -> Unit, onMove: (InboxItem, ThoughtPosition) -> Unit, onSpaceTap: () -> Unit,
+    actionMarks: Map<String, ThoughtActionMark>, onAction: (InboxItem) -> Unit, onForce: (InboxItem) -> Unit
 ) {
     val density = LocalDensity.current.density
     val ordered = remember(items, focusedId) {
         items.sortedBy { if (it.id == focusedId) 2 else if (it.base?.optBoolean("is_group") == true) 0 else 1 }
     }
     val bounds = remember { mutableMapOf<String, Rect>() }
+    val actionBounds = remember { mutableMapOf<String, Rect>() }
     var preview by remember { mutableStateOf<Pair<String, ThoughtPosition>?>(null) }
     val currentItems by rememberUpdatedState(ordered)
     val currentCamera by rememberUpdatedState(camera)
@@ -143,6 +150,8 @@ fun VoidSurface(
     val cameraChanged by rememberUpdatedState(onCamera)
     val cameraSaved by rememberUpdatedState(onCameraSaved)
     val spaceTap by rememberUpdatedState(onSpaceTap)
+    val actionTap by rememberUpdatedState(onAction)
+    val force by rememberUpdatedState(onForce)
     val transition = rememberInfiniteTransition(label = "floating-void")
     val phase by transition.animateFloat(0f, (2 * PI).toFloat(),
         infiniteRepeatable(tween(5000, easing = LinearEasing)), label = "thought-drift")
@@ -155,18 +164,34 @@ fun VoidSurface(
         awaitEachGesture {
             val down = awaitFirstDown()
             val thought = currentItems.lastOrNull { bounds[it.id]?.contains(down.position) == true }
-            val movable = thought?.takeIf { it.base?.optBoolean("is_locked") != true }
+            val badge = thought?.takeIf { actionBounds[it.id]?.contains(down.position) == true }
+            val movable = thought?.takeIf { badge == null && it.base?.optBoolean("is_locked") != true }
             var active = movable
             var view = currentCamera
             var accumulated = Offset.Zero
             var dragged = false
             var transformed = false
+            var longPressed = false
+            var elapsed = 0L
             var point = movable?.position
             try {
-                do {
-                    val event = awaitPointerEvent()
+                while (true) {
+                    val event = if (thought != null && badge == null && !dragged && !transformed && !longPressed) {
+                        val remaining = viewConfiguration.longPressTimeoutMillis - elapsed
+                        withTimeoutOrNull(remaining.coerceAtLeast(1)) { awaitPointerEvent() }
+                    } else awaitPointerEvent()
+                    if (event == null) {
+                        longPressed = true; active = null; preview = null
+                        force(thought!!)
+                        continue
+                    }
                     val pressed = event.changes.count { it.pressed }
-                    if (pressed >= 2) {
+                    event.changes.firstOrNull { it.id == down.id }?.let {
+                        elapsed = it.uptimeMillis - down.uptimeMillis
+                    }
+                    if (longPressed) {
+                        event.changes.forEach { it.consume() }
+                    } else if (pressed >= 2) {
                         transformed = true; active = null; preview = null
                         view = view.transform(event.calculatePan(), event.calculateZoom(),
                             event.calculateCentroid(useCurrent = false), currentSize, density)
@@ -183,7 +208,9 @@ fun VoidSurface(
                             if (starting || dragged) {
                                 dragged = true
                                 val movement = if (starting) accumulated else delta
-                                if (active != null && point != null) {
+                                if (badge != null) {
+                                    change.consume()
+                                } else if (active != null && point != null) {
                                     point = ThoughtPosition(point!!.x + movement.x / (density * view.zoom),
                                         point!!.y + movement.y / (density * view.zoom))
                                     preview = active!!.id to point!!
@@ -195,12 +222,14 @@ fun VoidSurface(
                             }
                         }
                     }
-                } while (event.changes.any { it.pressed })
-                if (dragged && active != null && point != null) move(active!!, point!!)
-                else if (!dragged && !transformed) {
-                    if (thought != null) edit(thought) else spaceTap()
+                    if (event.changes.none { it.pressed }) break
                 }
-                if (dragged || transformed) cameraSaved(view)
+                if (dragged && active != null && point != null) move(active!!, point!!)
+                else if (!dragged && !transformed && !longPressed) {
+                    if (badge != null) actionTap(badge)
+                    else if (thought != null) edit(thought) else spaceTap()
+                }
+                if ((dragged && badge == null) || transformed) cameraSaved(view)
             } finally { preview = null }
         }
     }) {
@@ -249,29 +278,50 @@ fun VoidSurface(
                     }
                     val title = if (item.local.isNull("title")) "" else item.local.optString("title")
                     val label = (if (title.isEmpty()) "" else "$title: ") + item.local.getString("content")
-                    Text(label, color = Color(0xFF333333), fontSize = 14.sp,
-                        textAlign = TextAlign.Center, maxLines = 8, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
+                    val mark = actionMarks[item.id]
+                    Box(Modifier
                             .shadow(if (action) 16.dp else 4.dp, shape,
                                 ambientColor = if (action) Color.Red else Color.Black,
                                 spotColor = if (action) Color.Red else Color.Black)
                             .background(Color(0xFFFCFCFC), shape)
                             .border(if (action || item.conflict != null || item.id == focusedId) 2.dp else 1.dp, outline, shape)
                             .defaultMinSize(minWidth = 100.dp)
-                            .padding(horizontal = 20.dp, vertical = 10.dp)
-                            .semantics { onClick("Open thought") { edit(item); true } })
+                            .heightIn(min = if (mark == null) 0.dp else 44.dp)
+                            .semantics {
+                                onClick("Open thought") { edit(item); true }
+                                onLongClick("Force action") { force(item); true }
+                            }) {
+                        Text(label, color = Color(0xFF333333), fontSize = 14.sp,
+                            textAlign = TextAlign.Center, maxLines = 8, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.align(Alignment.Center)
+                                .padding(start = 20.dp, end = if (mark == null) 20.dp else 64.dp,
+                                    top = 10.dp, bottom = 10.dp))
+                        if (mark != null) ThoughtActionGlyph(mark,
+                            Modifier.align(Alignment.CenterEnd).size(44.dp).semantics {
+                                contentDescription = mark.label
+                                onClick(mark.label) { actionTap(item); true }
+                            }.padding(10.dp))
+                    }
                 }
             }
         }, modifier = Modifier.matchParentSize()) { measurables, constraints ->
             val children = measurables.map { it.measure(Constraints(maxWidth = (300 * density).toInt())) }
             layout(constraints.maxWidth, constraints.maxHeight) {
                 bounds.clear()
+                actionBounds.clear()
                 children.forEachIndexed { index, child ->
                     val item = ordered[index]
                     nodeSizes[item.id] = Size(child.width / density, child.height / density)
                     val origin = camera.screen(displayPosition(item), Size(constraints.maxWidth.toFloat(),
                         constraints.maxHeight.toFloat()), density)
                     bounds[item.id] = Rect(origin, Size(child.width * camera.zoom, child.height * camera.zoom))
+                    if (actionMarks[item.id] != null) {
+                        val badgeSize = 44 * density
+                        actionBounds[item.id] = Rect(
+                            Offset(origin.x + (child.width - badgeSize) * camera.zoom,
+                                origin.y + (child.height - badgeSize) / 2 * camera.zoom),
+                            Size(badgeSize * camera.zoom, badgeSize * camera.zoom))
+                    }
                     child.placeWithLayer(origin.x.coerceIn(-1000000f, 1000000f).toInt(),
                         origin.y.coerceIn(-1000000f, 1000000f).toInt()) {
                         scaleX = camera.zoom; scaleY = camera.zoom

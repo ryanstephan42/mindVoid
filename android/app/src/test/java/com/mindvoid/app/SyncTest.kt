@@ -26,30 +26,132 @@ class SyncTest {
     private fun store(): Store = Store(context, "test-${UUID.randomUUID()}.db")
 
     @Test
-    fun readyPopupIsRememberedAcrossRestartAndNeverClaimsAnUnsyncedEdit() {
-        val name = "popup-${UUID.randomUUID()}.db"
-        val copy = remote()
-        val record = JSONObject().put("id", "new-proposal").put("thought_id", 7)
-            .put("source_revision", "a".repeat(64)).put("proposal_hash", "b".repeat(64)).put("status", "proposed")
-            .put("source", JSONObject().put("title", JSONObject.NULL).put("content", "Server")
-                .put("created_at", copy.getString("created_at")).put("needs_action", false))
-        val response = JSONObject().put("proposals", JSONArray().put(record))
-        Store(context, name).use { db ->
-            db.bindIdentity(snapshot(copy)); db.acceptSnapshot(snapshot(copy)); db.saveProposals(response)
-            assertTrue(db.consumeNewProposalPopup())
-            assertFalse(db.consumeNewProposalPopup())
-        }
-        Store(context, name).use { db ->
+    fun actionIndicatorBelongsOnlyToItsUnchangedSyncedCreation() {
+        store().use { db ->
+            val copy = remote()
+            db.bindIdentity(snapshot(copy)); db.acceptSnapshot(snapshot(copy))
+            val response = actionResponse(copy, status = "proposed", completed = false)
             db.saveProposals(response)
-            assertFalse(db.consumeNewProposalPopup())
-            record.put("id", "reconsidered-proposal")
-            db.saveProposals(response)
-            assertTrue(db.consumeNewProposalPopup())
+            val state = thoughtActionState(db.list().single(), response)
+            assertEquals(ThoughtActionMark.Recommended, thoughtActionMark(state, thoughtActionRecord(state, response)))
             db.save(db.list().single().id, "", "Unsynced edit", false)
-            record.put("id", "later-proposal")
-            db.saveProposals(response)
-            assertFalse(db.consumeNewProposalPopup())
+            assertNull(thoughtActionState(db.list().single(), response))
         }
+        store().use { db ->
+            val copy = remote()
+            db.bindIdentity(snapshot(copy)); db.acceptSnapshot(snapshot(copy))
+            val response = actionResponse(copy)
+            db.saveProposals(response)
+            db.acceptSnapshot(snapshot(remote().put("created_at", "2026-11-25T00:00:00Z")))
+            assertNull(thoughtActionState(db.list().single(), response))
+        }
+    }
+
+    private fun actionResponse(vararg copies: JSONObject, status: String = "done", completed: Boolean = true): JSONObject {
+        val states = JSONArray()
+        val records = JSONArray()
+        copies.forEach { copy ->
+            val source = captureFields(copy).put("created_at", copy.getString("created_at"))
+            val id = "job-${copy.getLong("id")}"
+            states.put(JSONObject().put("thought_id", copy.getLong("id")).put("source_revision", "c".repeat(64))
+                .put("source", source).put("status", status).put("completed", completed).put("job_id", id))
+            records.put(JSONObject().put("id", id).put("thought_id", copy.getLong("id"))
+                .put("source_revision", "c".repeat(64)).put("proposal_hash", "d".repeat(64)).put("status", status)
+                .put("source", source).put("task", JSONObject()).put("action", JSONObject()
+                    .put("kind", "family_task").put("title", "Synthetic task").put("description", "Synthetic action")))
+        }
+        return JSONObject().put("proposals", records).put("thought_states", states)
+    }
+
+    @Test
+    fun scheduledOrUncertainNoticeDoesNotOfferCompletedTrash() {
+        val state = JSONObject().put("status", "done").put("completed", false)
+        val record = JSONObject().put("notice_status", "queued")
+        assertEquals(ThoughtActionMark.Processing, thoughtActionMark(state, record))
+        record.put("notice_status", "uncertain")
+        assertEquals(ThoughtActionMark.Error, thoughtActionMark(state, record))
+        record.put("notice_status", "done"); state.put("completed", true)
+        assertEquals(ThoughtActionMark.Completed, thoughtActionMark(state, record))
+    }
+
+    @Test
+    fun completedRemovalPersistsAsOneGuardedBatchNotIndividualDeletes() {
+        val name = "cleanup-${UUID.randomUUID()}.db"
+        val copy = remote()
+        var db = Store(context, name)
+        db.bindIdentity(snapshot(copy)); db.acceptSnapshot(snapshot(copy)); db.saveProposals(actionResponse(copy))
+        val original = db.list().single()
+        db.queueCompletedRemoval(listOf(original to thoughtActionState(original, JSONObject(db.metadata("proposals")!!))!!))
+        val pending = db.pendingCompletedCleanup()!!
+        assertNull(db.nextOperation())
+        db.close()
+        db = Store(context, name)
+        try {
+            assertEquals(pending.toString(), db.pendingCompletedCleanup().toString())
+            assertTrue(db.list().single().deleted)
+            val replacement = remote(content = "A new thought", revision = "b".repeat(64))
+                .put("created_at", "2026-11-25T00:00:00Z")
+            db.acceptSnapshot(snapshot(replacement))
+            assertEquals(original.base!!.getString("created_at"), db.list().single().base!!.getString("created_at"))
+            assertThrows(IllegalStateException::class.java) {
+                db.acknowledgeCompletedCleanup(pending, JSONObject().put("deleted_ids", JSONArray().put(99)))
+            }
+            assertTrue(db.list().single().deleted)
+            db.acknowledgeCompletedCleanup(pending, JSONObject().put("deleted_ids", JSONArray().put(7)))
+            db.acceptSnapshot(snapshot(replacement))
+            assertNull(db.pendingCompletedCleanup())
+            assertEquals("A new thought", db.list().single().local.getString("content"))
+            assertNotEquals(original.id, db.list().single().id)
+        } finally { db.close() }
+    }
+
+    @Test
+    fun staleCompletedSelectionDoesNotTombstoneAnyThought() {
+        store().use { db ->
+            val first = remote()
+            val second = remote(8, "Second")
+            db.bindIdentity(snapshot(first, second)); db.acceptSnapshot(snapshot(first, second))
+            val response = actionResponse(first, second)
+            db.saveProposals(response)
+            val selected = db.list().map { it to thoughtActionState(it, response)!! }
+            db.acceptSnapshot(snapshot(first, remote(8, "Second", "b".repeat(64))))
+            assertThrows(IllegalStateException::class.java) { db.queueCompletedRemoval(selected) }
+            assertTrue(db.list().none { it.deleted })
+            assertNull(db.pendingCompletedCleanup())
+        }
+    }
+
+    @Test
+    fun rejectedAtomicCleanupRestoresTheWholeSelectionBeforeImportingEdits() {
+        val server = MockWebServer()
+        val first = remote()
+        val second = remote(8, "Second")
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                "/sync/snapshot" -> MockResponse().setBody(snapshot(first,
+                    remote(8, "Edited on server", "b".repeat(64))).toString())
+                "/processing/proposals" -> MockResponse().setBody(actionResponse(first, second).toString())
+                "/processing/completed/cleanup" -> MockResponse().setResponseCode(409)
+                    .setBody(JSONObject().put("detail", JSONObject().put("code", "cleanup_changed")).toString())
+                else -> error("Unexpected individual request: ${request.path}")
+            }
+        }
+        server.start()
+        try {
+            store().use { db ->
+                db.bindIdentity(snapshot(first, second)); db.acceptSnapshot(snapshot(first, second))
+                val response = actionResponse(first, second)
+                db.saveProposals(response)
+                db.queueCompletedRemoval(db.list().map { it to thoughtActionState(it, response)!! })
+                assertThrows(HttpFailure::class.java) {
+                    SyncEngine(db, Api(Connection(server.url("/").toString().trimEnd('/'), null))).run()
+                }
+                assertTrue(db.list().none { it.deleted })
+                assertNull(db.pendingCompletedCleanup())
+                assertEquals("Edited on server", db.list().first { it.serverId == 8L }.local.getString("content"))
+                assertNull(thoughtActionState(db.list().first { it.serverId == 8L }, response))
+            }
+        } finally { server.shutdown() }
     }
 
     @Test

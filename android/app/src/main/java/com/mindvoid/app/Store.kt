@@ -6,6 +6,7 @@ import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 import java.util.UUID
@@ -178,12 +179,94 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
     @Synchronized
     fun delete(id: String) = transaction { db ->
         val current = item(id)
+        check(!current.deleted) { "Removal is already queued" }
         val values = ContentValues().apply {
             put("deleted", 1)
             put("dirty", 1)
             put("generation", current.generation + 1)
         }
         db.update("items", values, "id=?", arrayOf(id))
+    }
+
+    @Synchronized
+    fun queueCompletedRemoval(selection: List<Pair<InboxItem, JSONObject>>) = transaction { db ->
+        check(metadata("completed_cleanup") == null) { "A completed-thought removal is queued; sync it first." }
+        check(selection.isNotEmpty() && selection.map { it.first.id }.distinct().size == selection.size) {
+            "Choose a nonempty, unique completed-thought selection"
+        }
+        val saved = metadata("proposals")?.let(::JSONObject)
+        val selected = selection.map { (expected, state) ->
+            val current = item(expected.id)
+            val fresh = thoughtActionState(current, saved)
+            check(current.generation == expected.generation &&
+                current.base?.optString("revision") == expected.base?.optString("revision") &&
+                fresh?.optBoolean("completed") == true &&
+                fresh.optString("source_revision") == state.getString("source_revision")) {
+                "Completed thoughts changed; nothing was removed. Review the current thoughts."
+            }
+            db.rawQuery("SELECT 1 FROM operations WHERE item_id=?", arrayOf(current.id)).use {
+                check(!it.moveToFirst()) { "Finish syncing this thought before removing it" }
+            }
+            current to state
+        }
+        val payload = JSONObject().put("operation_id", UUID.randomUUID().toString())
+            .put("server_id", metadata("server_id") ?: error("Sync your server first"))
+            .put("selections", JSONArray().apply {
+                selected.forEach { (current, state) ->
+                    put(JSONObject().put("thought_id", current.serverId)
+                        .put("source_revision", state.getString("source_revision"))
+                        .put("base_revision", current.base!!.getString("revision")))
+                }
+            })
+        val local = JSONArray()
+        selected.forEach { (current, _) ->
+            val generation = current.generation + 1
+            db.update("items", ContentValues().apply {
+                put("deleted", 1); put("dirty", 0); put("generation", generation)
+            }, "id=?", arrayOf(current.id))
+            local.put(JSONObject().put("id", current.id).put("generation", generation))
+        }
+        putMetadata(db, "completed_cleanup", JSONObject().put("payload", payload).put("items", local).toString())
+        putMetadata(db, "status", "Completed-thought removal queued. External actions are unchanged.")
+    }
+
+    @Synchronized
+    fun pendingCompletedCleanup(): JSONObject? = metadata("completed_cleanup")?.let(::JSONObject)
+
+    private fun cleanupItems(pending: JSONObject): List<InboxItem> {
+        check(pendingCompletedCleanup()?.getJSONObject("payload")?.getString("operation_id") ==
+            pending.getJSONObject("payload").getString("operation_id")) { "Removal selection changed" }
+        val entries = pending.getJSONArray("items")
+        return (0 until entries.length()).map {
+            val entry = entries.getJSONObject(it)
+            val current = item(entry.getString("id"))
+            check(current.deleted && !current.dirty && current.generation == entry.getLong("generation")) {
+                "Queued removal changed; local data retained"
+            }
+            current
+        }
+    }
+
+    @Synchronized
+    fun acknowledgeCompletedCleanup(pending: JSONObject, response: JSONObject) = transaction { db ->
+        val selected = cleanupItems(pending)
+        val deleted = response.getJSONArray("deleted_ids")
+        check(deleted.length() == selected.size &&
+            (0 until deleted.length()).map { deleted.getLong(it) }.toSet() == selected.map { it.serverId }.toSet()) {
+            "Invalid completed-thought removal receipt; selection retained"
+        }
+        selected.forEach { db.delete("items", "id=?", arrayOf(it.id)) }
+        db.delete("metadata", "key=?", arrayOf("completed_cleanup"))
+    }
+
+    @Synchronized
+    fun rejectCompletedCleanup(pending: JSONObject) = transaction { db ->
+        cleanupItems(pending).forEach {
+            db.update("items", ContentValues().apply {
+                put("deleted", 0); put("generation", it.generation + 1)
+            }, "id=?", arrayOf(it.id))
+        }
+        db.delete("metadata", "key=?", arrayOf("completed_cleanup"))
     }
 
     @Synchronized
@@ -239,7 +322,7 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
                     put("local", captureFields(remote).toString())
                     put("dirty", 0)
                 })
-            } else if (!existing.dirty && existing.conflict == null) {
+            } else if (!existing.deleted && !existing.dirty && existing.conflict == null) {
                 db.update("items", ContentValues().apply {
                     put("base", remote.toString())
                     put("local", captureFields(remote).toString())
@@ -247,7 +330,7 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
             }
         }
         for (local in list()) {
-            if (local.serverId != null && local.serverId !in remoteIds && !local.dirty && local.conflict == null) {
+            if (local.serverId != null && local.serverId !in remoteIds && !local.deleted && !local.dirty && local.conflict == null) {
                 db.delete("items", "id=?", arrayOf(local.id))
             }
         }
@@ -378,8 +461,26 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
             check(record.getString("id").isNotBlank() && record.getLong("thought_id") > 0 &&
                 record.getString("source_revision").matches(Regex("[0-9a-f]{64}"))) { "Invalid proposal identity" }
             check(record.getString("status") in setOf("queued", "classifying", "proposed", "approved",
-                "preparing", "sending", "done", "failed", "uncertain", "stale", "none", "dismissed")) {
+                "preparing", "sending", "done", "failed", "uncertain", "stale", "none", "needs_details", "dismissed")) {
                 "Invalid proposal status"
+            }
+            response.optJSONArray("thought_states")?.let { states ->
+                val ids = mutableSetOf<Long>()
+                for (index in 0 until states.length()) {
+                    val state = states.getJSONObject(index)
+                    val id = state.getLong("thought_id")
+                    check(id > 0 && ids.add(id) &&
+                        state.getString("source_revision").matches(Regex("[0-9a-f]{64}"))) { "Invalid thought action identity" }
+                    check(state.getString("status") in setOf("unconsidered", "queued", "classifying", "proposed",
+                        "approved", "preparing", "sending", "done", "none", "needs_details", "dismissed",
+                        "failed", "uncertain")) { "Invalid thought action state" }
+                    check(!state.getBoolean("completed") || state.getString("status") == "done") {
+                        "Unfinished thought cannot be completed"
+                    }
+                    val source = state.getJSONObject("source")
+                    source.getString("content"); source.getBoolean("needs_action")
+                    java.time.Instant.parse(source.getString("created_at"))
+                }
             }
             record.optJSONObject("action")?.let { action ->
                 check(action.getString("kind") in setOf("family_task", "calendar_event", "budget_entry",
@@ -435,24 +536,6 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
     fun proposalRefreshError(message: String) = transaction { putMetadata(it, "proposal_refresh_error", message) }
 
     @Synchronized
-    fun consumeNewProposalPopup(): Boolean {
-        val records = metadata("proposals")?.let(::JSONObject)?.optJSONArray("proposals") ?: return false
-        val seen = metadata("proposal_popups_seen")?.let(::JSONObject) ?: JSONObject()
-        val fresh = (0 until records.length()).map { records.getJSONObject(it) }.filter { record ->
-            record.getString("status") == "proposed" &&
-                proposalMatchesLocal(record, list().find { it.serverId == record.getLong("thought_id") })
-        }.map { record ->
-            "${record.getString("id")}:${record.getString("source_revision")}:${record.getString("proposal_hash")}"
-        }.filterNot { seen.has(it) }
-        if (fresh.isEmpty()) return false
-        transaction { db ->
-            fresh.forEach { seen.put(it, true) }
-            putMetadata(db, "proposal_popups_seen", seen.toString())
-        }
-        return true
-    }
-
-    @Synchronized
     fun saveProcessingStatus(response: JSONObject) = transaction { db ->
         val worker = response.getJSONObject("worker")
         worker.getString("status"); worker.getBoolean("recent")
@@ -465,6 +548,7 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
     fun export(): String = JSONObject().apply {
         put("server_id", metadata("server_id") ?: JSONObject.NULL)
         put("map", metadata("map")?.let(::JSONObject) ?: JSONObject.NULL)
+        put("completed_cleanup", pendingCompletedCleanup() ?: JSONObject.NULL)
         put("items", org.json.JSONArray().apply {
             list().forEach { item -> put(JSONObject().apply {
                 put("local_id", item.id); put("server_id", item.serverId ?: JSONObject.NULL)
