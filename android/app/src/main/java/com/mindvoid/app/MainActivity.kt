@@ -166,8 +166,8 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
             }
         }
     }
-    fun mutate(action: () -> Unit) {
-        try { action(); app.sync() }
+    fun mutate(followUp: Boolean = false, action: () -> Unit) {
+        try { action(); app.sync(followUp) }
         catch (failure: Exception) { error = "Could not save: ${failure.message}" }
     }
     fun saveView(view: VoidCamera) {
@@ -406,7 +406,7 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
                 }
             },
             confirmButton = { TextButton(onClick = {
-                mutate { app.store.queueCompletedRemoval(selection); completedRemoval = null }
+                mutate(followUp = true) { app.store.queueCompletedRemoval(selection); completedRemoval = null }
             }) { Text(if (selection.size == 1) "Remove thought" else "Remove ${selection.size} thoughts") } },
             dismissButton = { TextButton(onClick = { completedRemoval = null }) { Text("Cancel") } })
     }

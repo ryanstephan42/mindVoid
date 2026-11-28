@@ -155,6 +155,45 @@ class SyncTest {
     }
 
     @Test
+    fun cleanupQueuedDuringSnapshotCannotBeReportedAsAlreadySynced() {
+        val server = MockWebServer()
+        store().use { db ->
+            val copy = remote()
+            val response = actionResponse(copy)
+            db.bindIdentity(snapshot(copy)); db.acceptSnapshot(snapshot(copy)); db.saveProposals(response)
+            var reads = 0
+            var deleted = false
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.path) {
+                    "/sync/snapshot" -> {
+                        reads++
+                        if (reads == 2) {
+                            val item = db.list().single()
+                            db.queueCompletedRemoval(listOf(item to thoughtActionState(item, response)!!))
+                        }
+                        MockResponse().setBody((if (deleted) snapshot() else snapshot(copy)).toString())
+                    }
+                    "/processing/completed/cleanup" -> {
+                        deleted = true
+                        MockResponse().setBody(JSONObject().put("deleted_ids", JSONArray().put(7)).toString())
+                    }
+                    else -> error("Unexpected individual request: ${request.path}")
+                }
+            }
+            server.start()
+            try {
+                val engine = SyncEngine(db, Api(Connection(server.url("/").toString().trimEnd('/'), null)))
+                assertFalse(engine.run())
+                assertNotNull(db.pendingCompletedCleanup())
+                assertFalse(db.metadata("status")!!.startsWith("Synced"))
+                assertTrue(engine.run())
+                assertTrue(db.list().isEmpty())
+                assertNull(db.pendingCompletedCleanup())
+            } finally { server.shutdown() }
+        }
+    }
+
+    @Test
     fun automaticApprovalEpochIsCapturedOnlyForNewThoughtsAfterOptIn() {
         store().use { db ->
             db.bindIdentity(snapshot())

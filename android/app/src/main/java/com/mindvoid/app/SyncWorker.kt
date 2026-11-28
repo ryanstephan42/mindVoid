@@ -34,9 +34,9 @@ class MindVoidApp : Application() {
         )
     }
 
-    fun sync() {
+    fun sync(followUp: Boolean = false) {
         WorkManager.getInstance(this).enqueueUniqueWork(
-            "mindvoid-sync", ExistingWorkPolicy.KEEP,
+            "mindvoid-sync", if (followUp) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<SyncWorker>().setConstraints(syncConstraints()).build()
         )
     }
@@ -53,21 +53,21 @@ class SyncEngine(private val store: Store, private val api: Api) {
         // appear on the server but still have no server ID in our local item.
         val snapshot = api.request("/sync/snapshot")
         store.bindIdentity(snapshot)
-        store.pendingCompletedCleanup()?.let { pending ->
-            try {
-                store.acknowledgeCompletedCleanup(pending,
-                    api.request("/processing/completed/cleanup", pending.getJSONObject("payload")))
-            } catch (error: HttpFailure) {
-                if ((error.status == 409 && error.response.optJSONObject("detail")?.optString("code") == "cleanup_changed")
-                    || error.status == 404) {
-                    store.rejectCompletedCleanup(pending)
-                    store.acceptSnapshot(api.request("/sync/snapshot"))
-                    store.saveProposals(api.request("/processing/proposals"))
-                }
-                throw error
-            }
-        }
         repeat(100) {
+            store.pendingCompletedCleanup()?.let { pending ->
+                try {
+                    store.acknowledgeCompletedCleanup(pending,
+                        api.request("/processing/completed/cleanup", pending.getJSONObject("payload")))
+                } catch (error: HttpFailure) {
+                    if ((error.status == 409 && error.response.optJSONObject("detail")?.optString("code") == "cleanup_changed")
+                        || error.status == 404) {
+                        store.rejectCompletedCleanup(pending)
+                        store.acceptSnapshot(api.request("/sync/snapshot"))
+                        store.saveProposals(api.request("/processing/proposals"))
+                    }
+                    throw error
+                }
+            }
             val operation = store.nextOperation()
             if (operation == null) {
                 store.acceptSnapshot(api.request("/sync/snapshot"))
@@ -80,6 +80,10 @@ class SyncEngine(private val store: Store, private val api: Api) {
                 if (capabilities != null && (0 until capabilities.length()).any {
                     capabilities.optString(it) == "action_proposals"
                 }) store.saveProcessingStatus(api.request("/processing/status"))
+                if (store.pendingCompletedCleanup() != null) {
+                    store.status("Completed-thought removal queued; sync will continue.")
+                    return false
+                }
                 val conflicts = store.list().count { it.conflict != null }
                 store.status(if (conflicts > 0) "$conflicts conflict(s): choose which copy to keep."
                     else "Synced ${Instant.now()}")
