@@ -185,6 +185,7 @@ class SyncTest {
                 val engine = SyncEngine(db, Api(Connection(server.url("/").toString().trimEnd('/'), null)))
                 assertFalse(engine.run())
                 assertNotNull(db.pendingCompletedCleanup())
+                assertFalse(db.finishSync("Synced too early"))
                 assertFalse(db.metadata("status")!!.startsWith("Synced"))
                 assertTrue(engine.run())
                 assertTrue(db.list().isEmpty())

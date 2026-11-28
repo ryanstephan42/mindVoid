@@ -284,6 +284,13 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
     fun status(message: String) = transaction { putMetadata(it, "status", message) }
 
     @Synchronized
+    fun finishSync(message: String): Boolean = transaction { db ->
+        val pending = metadata("completed_cleanup") != null
+        putMetadata(db, "status", if (pending) "Completed-thought removal queued; sync will continue." else message)
+        !pending
+    }
+
+    @Synchronized
     fun saveCamera(camera: VoidCamera) = transaction { putMetadata(it, "camera", camera.json()) }
 
     @Synchronized

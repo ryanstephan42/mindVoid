@@ -80,14 +80,9 @@ class SyncEngine(private val store: Store, private val api: Api) {
                 if (capabilities != null && (0 until capabilities.length()).any {
                     capabilities.optString(it) == "action_proposals"
                 }) store.saveProcessingStatus(api.request("/processing/status"))
-                if (store.pendingCompletedCleanup() != null) {
-                    store.status("Completed-thought removal queued; sync will continue.")
-                    return false
-                }
                 val conflicts = store.list().count { it.conflict != null }
-                store.status(if (conflicts > 0) "$conflicts conflict(s): choose which copy to keep."
+                return store.finishSync(if (conflicts > 0) "$conflicts conflict(s): choose which copy to keep."
                     else "Synced ${Instant.now()}")
-                return true
             }
 
             if (operation.payload.optJSONObject("fields")?.has("x_pos") == true) {
