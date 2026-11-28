@@ -292,8 +292,8 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
                 item.position.y + dimensions.height / 2), 1f)
             focusedId = item.id; search = false; saveView(camera)
         }
-        if (actionPreferences) ActionPreferences(app) { actionPreferences = false }
     }
+    if (actionPreferences) ActionPreferences(app) { actionPreferences = false }
     if (details) {
         AlertDialog(onDismissRequest = { details = false }, title = { Text("Your thoughts stay here") },
             text = {
