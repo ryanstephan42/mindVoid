@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy.orm import sessionmaker
 
-from main import ProcessingJobModel, get_db
+from main import ProcessingJobModel, ProcessingRecoveryArchiveModel, get_db
 from processing_worker import DeliveryUncertain, IntegrationUnavailable, Processor, TaskBoard, now
 import httpx
 from action_integrations import ActionRouter, ApprovalChanged
@@ -65,6 +65,45 @@ def decision(proposal):
     if proposal.get("action") and proposal["action"]["kind"] != "family_task":
         result["kind"] = proposal["action"]["kind"]
     return result
+
+
+def test_archiving_exact_orphan_hides_recovery_without_resolving_or_replaying_it(flow):
+    client, sessions, board, processor = flow
+    board.uncertain = True
+    thought = create(client)
+    processor.run_once()
+    proposal = proposals(client)[0]
+    client.post(f"/processing/proposals/{proposal['id']}/approve", json=decision(proposal))
+    processor.run_once()
+    path = f"/processing/proposals/{proposal['id']}/archive"
+    assert client.post(path, json=decision(proposal)).status_code == 409
+    assert client.delete(f"/thoughts/{thought['id']}").status_code == 200
+    assert any(record["id"] == proposal["id"] for record in proposals(client))
+    assert client.post(path, json=dict(decision(proposal), proposal_hash="0" * 64)).status_code == 409
+    assert client.post(path, json=dict(decision(proposal), source_revision="0" * 64)).status_code == 409
+    with sessions() as db:
+        before = db.get(ProcessingJobModel, proposal["id"])
+        preserved = {column.name: getattr(before, column.name) for column in before.__table__.columns}
+        audit_count = db.query(ActionApprovalAuditModel).count()
+        assert db.query(ProcessingRecoveryArchiveModel).count() == 0
+    for _ in range(2):
+        result = client.post(path, json=decision(proposal))
+        assert result.status_code == 200 and result.json()["status"] == "uncertain"
+    replacement = create(client)
+    processor.run_once()
+    visible = proposals(client)
+    assert all(record["id"] != proposal["id"] for record in visible)
+    assert any(record["thought_id"] == replacement["id"] and record["status"] == "proposed" for record in visible)
+    assert len(board.calls) == 1
+    with sessions() as db:
+        after = db.get(ProcessingJobModel, proposal["id"])
+        assert {column.name: getattr(after, column.name) for column in after.__table__.columns} == preserved
+        assert db.query(ActionApprovalAuditModel).count() == audit_count
+        archive = db.query(ProcessingRecoveryArchiveModel).one()
+        assert archive.job_id == proposal["id"] and archive.proposal_hash == proposal["proposal_hash"]
+        assert archive.archived_at is not None
+    client.headers.pop("Authorization")
+    assert client.post(path, json=decision(proposal)).status_code == 401
 
 
 def test_real_api_round_trip_requires_exact_approval_before_dispatch(flow):

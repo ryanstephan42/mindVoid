@@ -176,6 +176,14 @@ before marking an uncertain action complete. It never resends it. Calendar
 recovery requires the exact action UID in every approved calendar; other kinds
 require the exact destination record ID (`owner/repo#number` for an issue).
 
+An explicitly unwanted orphaned uncertain entry can be hidden from recovery with
+authenticated `POST /processing/proposals/{job_id}/archive`, supplying its exact
+`source_revision` and `proposal_hash`. This is visibility only: the processing
+record, approval, uncertainty and receipts remain unchanged, and no delivery is
+retried. Current-thought actions cannot be hidden this way. The additive
+`processing_recovery_archives` table retains the archive decision in database
+backups; rolling back to an older server may display the entry again.
+
 ### Daily backups and release signing
 
 `backend/database_backup.py` uses SQLite's backup API, including committed WAL

@@ -58,7 +58,9 @@ class ForceConfirmationTest {
         @Implementation
         fun onCreate() {
             // Robolectric does not initialize Startup's provider before Application.onCreate.
-            WorkManager.initialize(application, Configuration.Builder().build())
+            if (!WorkManager.isInitialized()) {
+                WorkManager.initialize(application, Configuration.Builder().build())
+            }
         }
     }
 
@@ -82,10 +84,11 @@ class ForceConfirmationTest {
             .put("source_revision", "c".repeat(64)).put("proposal_hash", "d".repeat(64))
             .put("source", source).put("status", "proposed")
             .put("task", JSONObject().put("title", "Synthetic task")
-                .put("description", "Only the fake API can receive this").put("priority", "MEDIUM")
-                .put("dueDate", JSONObject.NULL))
+                .put("description", "Only the fake API can receive this. ".repeat(20)).put("priority", "MEDIUM")
+                .put("dueDate", JSONObject.NULL).put("type", "FAMILY").put("isRepeating", false))
             .put("action", JSONObject().put("kind", "family_task").put("title", "Synthetic task")
-                .put("description", "Only the fake API can receive this"))
+                .put("description", "Only the fake API can receive this. ".repeat(20)).put("due_at", JSONObject.NULL)
+                .put("details", JSONObject.NULL).put("destination", JSONObject().put("label", "Synthetic board")))
         val state = JSONObject().put("thought_id", 7).put("source_revision", "c".repeat(64))
             .put("source", source).put("status", "proposed").put("completed", false)
             .put("job_id", "synthetic-job")
@@ -161,6 +164,40 @@ class ForceConfirmationTest {
         }
     }
 
+    private fun waitForReview() {
+        compose.onNodeWithText("Action for this thought").assertIsDisplayed()
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("Back to the Void").fetchSemanticsNodes().any {
+                !it.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
+            }
+        }
+    }
+
+    @Test(timeout = 90000)
+    fun indicatorAndConfirmedForceExposeTheSelectedProposalAndApproval() {
+        compose.onNodeWithContentDescription(ThoughtActionMark.Recommended.label, useUnmergedTree = true)
+            .performTouchInput { click() }
+        waitForReview()
+        compose.onNodeWithText("Approve action").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText("Deny").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
+        assertNoForceOrApproval()
+
+        thought().performTouchInput { longClick(Offset(20f, centerY)) }
+        touchConfirmation(releaseOnly = false)
+        compose.waitUntil(10000) { writes.any { it.first == "/processing/thoughts/7/force" } }
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("Action for this thought").fetchSemanticsNodes().isNotEmpty()
+        }
+        waitForReview()
+        compose.onNodeWithText("Approve action").assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText("Deny").assertIsDisplayed().assertIsEnabled()
+        assertEquals(1, writes.count { it.first == "/processing/thoughts/7/force" })
+        assertFalse(writes.any { it.first.endsWith("/approve") || it.first.endsWith("/dismiss") })
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
+        compose.onNodeWithText("Action for this thought").assertDoesNotExist()
+    }
+
     @Test(timeout = 90000)
     fun activityRequiresANewConfirmationTapNotTheOpeningGestureOrItsRelease() {
         thought().performTouchInput { click(Offset(20f, centerY)) }
@@ -207,6 +244,8 @@ class ForceConfirmationTest {
         touchConfirmation(releaseOnly = false)
         compose.waitUntil(10000) { writes.any { it.first == "/processing/thoughts/7/force" } }
         compose.waitUntil(10000) { compose.onAllNodesWithText("Force action").fetchSemanticsNodes().isEmpty() }
+        waitForReview()
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
         val forced = writes.filter { it.first == "/processing/thoughts/7/force" }
         assertEquals(1, forced.size)
         assertEquals("c".repeat(64), forced.single().second.getString("source_revision"))

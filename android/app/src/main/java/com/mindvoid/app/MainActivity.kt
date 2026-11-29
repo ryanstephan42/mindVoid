@@ -188,7 +188,7 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
         scope.launch {
             forceBusy = true
             try {
-                withContext(Dispatchers.IO) {
+                val reconsidered = withContext(Dispatchers.IO) {
                     app.syncMutex.withLock {
                         val connection = app.credentials.load() ?: throw java.io.IOException("Connect your server first")
                         val api = Api(connection)
@@ -206,9 +206,12 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
                         api.request("/processing/thoughts/${current.serverId}/force",
                             JSONObject().put("source_revision", state.getString("source_revision")))
                         app.store.saveProposals(api.request("/processing/proposals"))
+                        current
                     }
                 }
                 forceThought = null
+                reviewThought = reconsidered
+                proposals = true
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 error = failure.message ?: "Could not force interpretation"
@@ -450,6 +453,8 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
         else it.optString("status") in setOf("failed", "uncertain") ||
             it.optString("notice_status") in setOf("failed", "uncertain")
     }
+    val proposed = records.singleOrNull { it.optString("status") == "proposed" }
+        ?.takeIf { it.optJSONObject("action") != null && proposalMatchesLocal(it, current) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var recoveryId by remember { mutableStateOf<String?>(null) }
@@ -563,15 +568,6 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                     })
                     if (!record.isNull("error")) Text(record.getString("error"), color = Color(0xFFFCA5A5))
                     if (!record.isNull("notice_error")) Text(record.getString("notice_error"), color = Color(0xFFFCA5A5))
-                    if (status == "proposed") {
-                        val item = app.store.list().find { it.serverId == record.getLong("thought_id") }
-                        Row {
-                            TextButton(enabled = !busy && action != null && proposalMatchesLocal(record, item),
-                                onClick = { refresh(record, "approve") }) { Text("Approve action") }
-                            TextButton(enabled = !busy && proposalMatchesLocal(record, item),
-                                onClick = { refresh(record) }) { Text("Deny") }
-                        }
-                    }
                     if (status == "needs_details" && current != null) TextButton(enabled = !busy,
                         onClick = { onEdit(current) }) { Text("Add missing details") }
                     if (status == "failed") TextButton(enabled = !busy,
@@ -600,8 +596,17 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                 }
             }
         },
-        confirmButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Back to the Void") } },
-        dismissButton = { TextButton(enabled = !busy, onClick = { refresh() }) { Text("Refresh") } })
+        confirmButton = {
+            if (proposed != null) Row {
+                TextButton(enabled = !busy, onClick = { refresh(proposed, "approve") }) { Text("Approve action") }
+                TextButton(enabled = !busy, onClick = { refresh(proposed) }) { Text("Deny") }
+            } else TextButton(enabled = !busy, onClick = onDismiss) { Text("Back to the Void") }
+        },
+        dismissButton = {
+            TextButton(enabled = !busy, onClick = { if (proposed != null) onDismiss() else refresh() }) {
+                Text(if (proposed != null) "Back to the Void" else "Refresh")
+            }
+        })
 }
 
 @Composable

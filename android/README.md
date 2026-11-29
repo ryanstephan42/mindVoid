@@ -26,7 +26,9 @@ Each thought has a small action indicator: a sparkle for a recommendation, a clo
 for processing/delivery, or an attention mark for missing details or a failure.
 Tap the indicator to review that thought's exact action and **Approve action** or
 **Deny**. Tapping the text still edits it. Suggestions never open a generic popup.
-Long-press the text for **Force action**, then confirm reinterpretation. This does
+Long-press the text for **Force action**, then confirm reinterpretation. Successful
+submission opens that thought's progress/review dialog; approval and denial stay
+outside the scrolling details so long descriptions cannot hide them. This does
 not approve anything, replay a delivered/uncertain action or enable automatic
 approval. Missing critical details ask a focused question; edit the thought to
 answer. Imperative intent suggests todos, appointment dates suggest calendars,
@@ -229,7 +231,9 @@ accepted create's response is lost. These do not substitute for a real phone tes
 `ForceConfirmationTest` renders the real `MainActivity` and native confirmation
 dialog against a loopback fake API. It covers edit/drag/indicator routing, a held
 long press, release-only rejection over the confirmation button, cancellation,
-and exactly one revision-bound request after a fresh confirmation press:
+and exactly one revision-bound request after a fresh confirmation press. It also
+checks that indicator taps and confirmed force open the selected review with
+visible approval/denial controls, including long descriptions:
 
 ```bash
 ./gradlew :app:testDebugUnitTest --tests com.mindvoid.app.ForceConfirmationTest

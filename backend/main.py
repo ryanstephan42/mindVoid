@@ -283,6 +283,14 @@ class ProcessingInterpretationModel(Base):
     forced = Column(Boolean, nullable=False, default=False)
 
 
+class ProcessingRecoveryArchiveModel(Base):
+    __tablename__ = "processing_recovery_archives"
+    job_id = Column(String(36), primary_key=True)
+    source_revision = Column(String(64), nullable=False)
+    proposal_hash = Column(String(64), nullable=False)
+    archived_at = Column(DateTime, nullable=False, default=lambda: utc_now().replace(tzinfo=None))
+
+
 class AutoApprovalEnrollmentModel(Base):
     __tablename__ = "auto_approval_enrollments"
     job_id = Column(String(36), primary_key=True)
@@ -1057,8 +1065,9 @@ def list_proposals(db: Session = Depends(get_db)):
         else_=1), ProcessingJobModel.created_at.desc()).all()
     records = [proposal_view(job, db) for job in jobs]
     current = [record for record in records if record["source"] is not None]
+    archived = {row.job_id for row in db.query(ProcessingRecoveryArchiveModel.job_id).all()}
     history = [record for record in records if record["source"] is None
-               and record["status"] in ("done", "uncertain")][:100]
+               and record["status"] in ("done", "uncertain") and record["id"] not in archived][:100]
     by_source = {(job.thought_id, job.source_revision): job for job in jobs}
     states = []
     for thought in db.query(ThoughtModel).all():
@@ -1146,6 +1155,20 @@ def approve_proposal(job_id: str, decision: ProposalDecision, db: Session = Depe
 @app.post("/processing/proposals/{job_id}/dismiss", dependencies=[Depends(require_auth)])
 def dismiss_proposal(job_id: str, decision: ProposalDecision, db: Session = Depends(get_db)):
     return decide_proposal(job_id, decision, db, False)
+
+
+@app.post("/processing/proposals/{job_id}/archive", dependencies=[Depends(require_auth)])
+def archive_recovery(job_id: str, decision: ProposalDecision, db: Session = Depends(get_db)):
+    begin_sync(db)
+    job = db.get(ProcessingJobModel, job_id)
+    if (job is None or job.status != "uncertain" or current_processing_thought(job, db) is not None
+            or job.source_revision != decision.source_revision or job.proposal_hash != decision.proposal_hash):
+        raise HTTPException(409, detail="Only the exact orphaned uncertain recovery record may be hidden")
+    if db.get(ProcessingRecoveryArchiveModel, job_id) is None:
+        db.add(ProcessingRecoveryArchiveModel(job_id=job_id, source_revision=job.source_revision,
+                                            proposal_hash=job.proposal_hash))
+    db.commit()
+    return {"id": job_id, "archived": True, "status": job.status}
 
 
 class RecoveryDecision(ProposalDecision):
