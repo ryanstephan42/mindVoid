@@ -1,0 +1,7 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:padding="4dp">
+    <ImageButton android:id="@+id/voice_button" android:layout_width="match_parent"
+        android:layout_height="match_parent" android:background="@drawable/voice_widget_background"
+        android:src="@drawable/ic_voice" android:padding="12dp" android:scaleType="fitCenter"
+        android:contentDescription="@string/voice_widget_description" />
+</FrameLayout>

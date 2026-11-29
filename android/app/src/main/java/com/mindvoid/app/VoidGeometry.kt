@@ -3,9 +3,18 @@ package com.mindvoid.app
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import org.json.JSONObject
+import kotlin.math.cos
+import kotlin.math.sin
 
 data class ThoughtPosition(val x: Double, val y: Double) {
     init { require(x.isFinite() && y.isFinite()) { "Position must be finite" } }
+}
+
+fun newThoughtPosition(camera: VoidCamera, count: Int): ThoughtPosition {
+    val angle = count * 2.399963229728653
+    val radius = if (count == 0) 0.0 else 65.0
+    return ThoughtPosition(camera.center.x - 85 + cos(angle) * radius,
+        camera.center.y - 25 + sin(angle) * radius)
 }
 
 val InboxItem.position: ThoughtPosition get() = ThoughtPosition(

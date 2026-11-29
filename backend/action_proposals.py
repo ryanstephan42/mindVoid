@@ -6,6 +6,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from zoneinfo import ZoneInfo
+from uuid import UUID
 
 
 class ProposalInvalid(ValueError):
@@ -94,7 +95,21 @@ def destination(proposal, config):
     if not isinstance(settings, dict):
         raise ProposalInvalid("This action integration is not configured")
     if kind == "family_task":
-        return {"kind": kind, "url": settings["url"], "label": "Family task board"}
+        result = {"kind": kind, "url": settings["url"], "label": "Family task board"}
+        if "default_assignee" in settings:
+            assignee = settings["default_assignee"]
+            if (not isinstance(assignee, dict) or set(assignee) != {"id", "name"}
+                    or not isinstance(assignee["id"], str) or not isinstance(assignee["name"], str)
+                    or not 1 <= len(assignee["name"].strip()) <= 200):
+                raise ProposalInvalid("Default task assignee needs a validated member ID and name")
+            try:
+                identifier = UUID(assignee["id"])
+            except ValueError as error:
+                raise ProposalInvalid("Default task assignee ID is invalid") from error
+            if not identifier.int or str(identifier) != assignee["id"]:
+                raise ProposalInvalid("Default task assignee ID must be a canonical member UUID")
+            result["assignee"] = dict(assignee)
+        return result
     if kind == "calendar_event":
         accounts = sorted(settings["accounts"])
         if not accounts:
@@ -138,3 +153,15 @@ def public_action(proposal):
     return {"kind": proposal["kind"], "title": proposal["title"], "description": proposal["description"],
             "due_at": proposal["due_at"], "details": proposal.get("details"),
             "destination": proposal.get("destination")}
+
+
+def family_task_payload(proposal):
+    if proposal["kind"] != "family_task":
+        return None
+    payload = {"title": proposal["title"], "description": proposal["description"],
+               "type": "FAMILY", "priority": "MEDIUM", "dueDate": proposal["due_at"],
+               "isRepeating": False}
+    assignee = proposal.get("destination", {}).get("assignee")
+    if assignee is not None:
+        payload["assigneeId"] = assignee["id"]
+    return payload

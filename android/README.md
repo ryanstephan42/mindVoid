@@ -22,9 +22,26 @@ normal capture into a status dashboard. Existing links and saved drawings are
 shown read-only; drawing/link creation and editing remain in the web app.
 Locked thoughts stay in place but can still have their text edited.
 
+**Voice thought widget:** choose **Add voice widget** in the small menu, then
+confirm in your launcher, or add mindVoid's **Voice thought** from Widgets. It
+requests a 1x1 cell; your launcher controls the actual size. Tap its microphone to
+open visible capture. On-device recognition is preferred when Android exposes it,
+with a user-granted microphone permission. Otherwise the installed phone speech
+UI is used with offline preference; that provider may use network, as disclosed
+on capture. No audio is saved or sent to the MindVoid server or a new transcription
+API. The recognizer's final nonempty result saves one ordinary thought immediately,
+using the saved Void view and existing capture/reference-time contract, then
+queues durable sync/processing under the current approval policy. Offline means
+saved/queued, not processed or delivered. Cancel, denied permission, unavailable
+speech, empty results and the 45-second timeout do not create thoughts. Leaving
+on-device capture cancels recording; a configuration change interrupts it rather
+than covertly restarting. Delegate speech results survive ordinary recreation.
+Persistent session receipts prevent duplicate/late results from creating another
+thought, even after removal. Pinning and microphone consent remain user actions.
+
 Each thought has a small action indicator: a sparkle for a recommendation, a clock
 for processing/delivery, or an attention mark for missing details or a failure.
-Tap the indicator to review that thought's exact action and **Approve action** or
+Tap the indicator to review that thought's exact action, configured assignee and **Approve action** or
 **Deny**. Tapping the text still edits it. Suggestions never open a generic popup.
 Long-press the text for **Force action**, then confirm reinterpretation. Successful
 submission opens that thought's progress/review dialog; approval and denial stay
@@ -243,6 +260,14 @@ This does not emulate Samsung's global input dispatcher or establish the cause
 of a particular live incident. Device gesture checks require isolated or
 separately approved test records; never inject coordinates from a stale or
 invalid accessibility target into production thoughts.
+
+`VoiceCaptureTest` uses isolated final speech results and on-device recognizer
+shadows (SDK33, the installed shadow's supported minimum) to check cancellation,
+denied permission, foreground-only recording, duplicate callbacks/recreation,
+durable receipt/insertion and unchanged automatic-policy enrollment. Its
+RemoteViews preview is an actual native rendering, not a phone/launcher screenshot.
+Real audio recognition and the launcher's offered 1x1 size require separately
+approved user participation after installation.
 
 For a device smoke test: capture/edit/move several thoughts in airplane mode, force
 close and reopen, verify persistence, reconnect, tap Sync, and verify exactly one

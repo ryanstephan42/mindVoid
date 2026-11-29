@@ -107,9 +107,17 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
 
     @Synchronized
     fun save(id: String?, title: String, content: String, action: Boolean, expected: InboxItem? = null,
-             position: ThoughtPosition? = null): String {
+             position: ThoughtPosition? = null, voiceSession: String? = null): String {
         require(content.isNotBlank() && content.length <= 10000 && title.length <= 200)
         return transaction { db ->
+            if (voiceSession != null) {
+                require(id == null && UUID.fromString(voiceSession).toString() == voiceSession)
+                metadata("voice_result:$voiceSession")?.let { return@transaction it }
+                val session = metadata("voice_session")?.let(::JSONObject)
+                check(session?.getString("id") == voiceSession && session.getString("status") == "active") {
+                    "This recording was canceled or replaced; no thought was saved."
+                }
+            }
             val localId = id ?: UUID.randomUUID().toString()
             val previous = id?.let { findItem(it) ?: expected }
             val fields = previous?.local?.let { JSONObject(it.toString()) } ?: JSONObject()
@@ -148,7 +156,33 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
                     check(db.update("items", values, "id=?", arrayOf(id)) == 1)
                 }
             }
+            if (voiceSession != null) {
+                putMetadata(db, "voice_result:$voiceSession", localId)
+                putMetadata(db, "voice_session", JSONObject().put("id", voiceSession)
+                    .put("status", "saved").put("changed_at", System.currentTimeMillis()).toString())
+            }
             localId
+        }
+    }
+
+    @Synchronized
+    fun beginVoiceSession(retry: Boolean = false): String = transaction { db ->
+        val previous = metadata("voice_session")?.let(::JSONObject)
+        val age = previous?.let { System.currentTimeMillis() - it.getLong("changed_at") }
+        if (!retry && previous != null && age != null && (previous.getString("status") == "active" && age in 0..120000 ||
+                previous.getString("status") != "active" && age in 0..1000)) return@transaction previous.getString("id")
+        UUID.randomUUID().toString().also { identifier ->
+            putMetadata(db, "voice_session", JSONObject().put("id", identifier).put("status", "active")
+                .put("changed_at", System.currentTimeMillis()).toString())
+        }
+    }
+
+    @Synchronized
+    fun cancelVoiceSession(identifier: String) = transaction { db ->
+        val current = metadata("voice_session")?.let(::JSONObject)
+        if (current?.getString("id") == identifier && current.getString("status") == "active") {
+            putMetadata(db, "voice_session", current.put("status", "canceled")
+                .put("changed_at", System.currentTimeMillis()).toString())
         }
     }
 

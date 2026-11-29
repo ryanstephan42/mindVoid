@@ -10,6 +10,7 @@ import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional
+from action_proposals import family_task_payload
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -1039,16 +1040,6 @@ def thought_completed(thought: ThoughtModel, db: Session):
     return bool(jobs) and all(processing_action_completed(job, db) for job in jobs)
 
 
-def family_task_payload(proposal: dict):
-    if proposal["kind"] != "family_task":
-        return None
-    return {
-        "title": proposal["title"], "description": proposal["description"],
-        "type": "FAMILY", "priority": "MEDIUM", "dueDate": proposal["due_at"],
-        "isRepeating": False,
-    }
-
-
 class ProposalDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     source_revision: str = Field(min_length=64, max_length=64)
@@ -1312,6 +1303,9 @@ def auto_approval_status(db: Session):
                 if key in settings:
                     values[key] = sorted(settings[key])
             public[kind] = values
+            if kind == "family_task" and "default_assignee" in settings:
+                from action_proposals import destination
+                values["default_assignee"] = destination({"kind": kind}, config)["assignee"]
             kinds.append(kind)
             if kind == "github_issue":
                 destinations.append("GitHub issues: " + ", ".join(settings["repositories"]))
@@ -1320,6 +1314,8 @@ def auto_approval_status(db: Session):
             else:
                 destinations.append({"family_task": "Family task board", "budget_entry": "Shared USD expense ledger",
                                      "reminder": "Configured Matrix family inbox"}[kind])
+                if kind == "family_task" and "default_assignee" in values:
+                    destinations[-1] += " - assigned to " + values["default_assignee"]["name"]
         fingerprint = hashlib.sha256(canonical_json(public).encode()).hexdigest()
     except (OSError, ValueError, KeyError) as error:
         warning = "Action configuration needs attention; automatic approvals are inactive"

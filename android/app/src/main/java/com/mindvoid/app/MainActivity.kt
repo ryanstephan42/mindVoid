@@ -76,8 +76,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
-import kotlin.math.cos
-import kotlin.math.sin
 
 class MainActivity : ComponentActivity() {
     private var active by mutableStateOf(false)
@@ -177,10 +175,7 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
     fun drop() {
         if (draft.isBlank() || draft.length > 10000) return
         mutate {
-            val angle = visible.size * 2.399963229728653
-            val radius = if (visible.isEmpty()) 0.0 else 65.0
-            focusedId = app.store.save(null, "", draft, false, position = ThoughtPosition(
-                camera.center.x - 85 + cos(angle) * radius, camera.center.y - 25 + sin(angle) * radius))
+            focusedId = app.store.save(null, "", draft, false, position = newThoughtPosition(camera, visible.size))
             draft = ""; focus.clearFocus(); saveView(camera)
         }
     }
@@ -255,6 +250,8 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
                 QuietControl("More", "more") { menu = true }
                 DropdownMenu(menu, { menu = false }) {
                     DropdownMenuItem(text = { Text("Sync now") }, onClick = { menu = false; app.sync() })
+                    DropdownMenuItem(text = { Text("Add voice widget") },
+                        onClick = { menu = false; VoiceWidget.requestPin(app) })
                     DropdownMenuItem(text = { Text("Connection") }, onClick = { menu = false; settings = true })
                     DropdownMenuItem(text = { Text("Sync details") }, onClick = { menu = false; details = true })
                     DropdownMenuItem(text = { Text("Issue plans") },
@@ -536,7 +533,9 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                         Text(it.getString("description"))
                         Text("Family task - ${it.getString("priority").lowercase()} priority")
                         Text(if (it.isNull("dueDate")) "No due date" else "Due: ${it.getString("dueDate")}")
-                        Text("No assignee or repeating schedule. A due date is not a notification promise.")
+                        val assignee = action?.optJSONObject("destination")?.optJSONObject("assignee")
+                        Text(if (assignee == null) "Unassigned" else "Assigned to: ${assignee.getString("name")}")
+                        Text("No repeating schedule. A due date is not a notification promise.")
                     }
                     if (task == null && action != null) ActionSummary(action)
                     record.optJSONObject("source")?.let {

@@ -184,6 +184,19 @@ retried. Current-thought actions cannot be hidden this way. The additive
 `processing_recovery_archives` table retains the archive decision in database
 backups; rolling back to an older server may display the entry again.
 
+### Default family-task assignee
+
+Set `family_task.default_assignee` in the existing private action configuration to
+`{"id": "<canonical-member-uuid>", "name": "<member-name>"}`, using the authenticated
+task board's `/api/users` response, not a model-generated name or ID. New proposals
+bind this member into their destination/hash and display the assignment in Android.
+Dispatch revalidates the member ID/name before posting `assigneeId`; recovery
+verification checks the same actual task-board field. Legacy unassigned records
+are not rewritten. Changing this configuration invalidates old destination hashes
+and the effective automatic-policy fingerprint; the still-enabled policy must be
+explicitly reviewed/reconfirmed for the new destination. It never autoapproves
+existing backlog. Existing tasks/approved proposal payloads remain unchanged.
+
 ### Daily backups and release signing
 
 `backend/database_backup.py` uses SQLite's backup API, including committed WAL

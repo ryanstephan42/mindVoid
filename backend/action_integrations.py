@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 import httpx
 from icalendar import Calendar, Event
 
-from action_proposals import ProposalInvalid, bind_destination, destination
+from action_proposals import ProposalInvalid, bind_destination, destination, family_task_payload
 
 
 class IntegrationUnavailable(RuntimeError):
@@ -87,9 +87,20 @@ class ActionRouter:
                     body = read_json(client.post(settings["url"].rstrip("/") + "/api/users/login",
                                                 json={"username": settings["username"],
                                                       "password": settings["password"]}))
-                token = body.get("token")
-                if not isinstance(token, str) or not token:
-                    raise IntegrationUnavailable("Task-board login returned an invalid token")
+                    token = body.get("token")
+                    if not isinstance(token, str) or not token:
+                        raise IntegrationUnavailable("Task-board login returned an invalid token")
+                    assignee = proposal["destination"].get("assignee")
+                    if assignee is not None:
+                        response = client.get(settings["url"].rstrip("/") + "/api/users",
+                                              headers={"Authorization": "Bearer " + token})
+                        response.raise_for_status()
+                        members = response.json()
+                        if not isinstance(members, list) or any(not isinstance(member, dict) for member in members):
+                            raise ValueError("Invalid task-board member list")
+                        matches = [member for member in members if member.get("id") == assignee["id"]]
+                        if len(matches) != 1 or matches[0].get("name") != assignee["name"]:
+                            raise ApprovalChanged("Configured task assignee changed; review the destination")
                 return token
             if kind == "calendar_event":
                 if sorted(settings["accounts"]) != proposal["destination"]["accounts"]:
@@ -111,9 +122,7 @@ class ActionRouter:
         try:
             with httpx.Client(timeout=20, follow_redirects=False) as client:
                 if kind == "family_task":
-                    payload = {"title": proposal["title"], "description": proposal["description"],
-                               "type": "FAMILY", "priority": "MEDIUM", "dueDate": proposal["due_at"],
-                               "isRepeating": False}
+                    payload = family_task_payload(proposal)
                     body = read_json(client.post(settings["url"].rstrip("/") + "/api/tasks", json=payload,
                                                 headers={"Authorization": "Bearer " + credential}))
                     result = body.get("id")
@@ -206,7 +215,9 @@ class ActionRouter:
                                 and record.get("description") == proposal["description"]
                                 and record.get("type") == "FAMILY" and record.get("priority") == "MEDIUM"
                                 and record.get("isRepeating") is False
-                                and record.get("assignedToId") is None and due_matches)
+                                and "assigneeId" in record
+                                and record["assigneeId"] == family_task_payload(proposal).get("assigneeId")
+                                and due_matches)
                 if kind == "budget_entry":
                     detail = proposal["details"]
                     response = client.get(settings["url"].rstrip("/") + "/api/transactions", params={

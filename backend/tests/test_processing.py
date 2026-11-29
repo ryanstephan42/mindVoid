@@ -435,6 +435,66 @@ def policy(client, enabled):
     return response.json()
 
 
+def test_default_assignee_is_bound_and_changed_assignment_invalidates_policy(auto_flow):
+    client, _, actions, processor, path, config = auto_flow
+    assignee = {"id": str(uuid.uuid4()), "name": "Test member"}
+    config["family_task"]["default_assignee"] = assignee
+    path.write_text(json.dumps(config))
+    enabled = policy(client, True)
+    create(client)
+    processor.run_once()
+    proposal = proposals(client)[0]
+    assert proposal["action"]["destination"]["assignee"] == assignee
+    assert proposal["task"]["assigneeId"] == assignee["id"]
+    stored_hash = proposal["proposal_hash"]
+    config["family_task"]["default_assignee"] = dict(assignee, id=str(uuid.uuid4()))
+    path.write_text(json.dumps(config))
+    current = client.get("/processing/auto-approval").json()
+    assert current["enabled"] and not current["effective"]
+    assert current["configuration_hash"] != enabled["configuration_hash"]
+    assert proposals(client)[0]["proposal_hash"] == stored_hash
+
+
+def test_dispatch_validates_bound_member_and_posts_only_that_assignee(monkeypatch):
+    assignee = {"id": str(uuid.uuid4()), "name": "Test member"}
+    config = {"family_task": {"url": "http://127.0.0.1:5123", "username": "test", "password": "test",
+                              "default_assignee": assignee}}
+    router = ActionRouter(config)
+    proposal = router.bind(validate_proposal(TASK))
+    requests = []
+    members = [dict(assignee, username="test")]
+    record = dict(TASK, id="synthetic-task", type="FAMILY", priority="MEDIUM", isRepeating=False,
+                  dueDate=TASK["due_at"], assigneeId=assignee["id"])
+    client_type = httpx.Client
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path.endswith("/login"):
+            return httpx.Response(200, json={"token": "synthetic"})
+        if request.url.path.endswith("/users"):
+            return httpx.Response(200, json=members)
+        if request.url.path.endswith("/tasks") and request.method == "GET":
+            return httpx.Response(200, json=[record] if request.url.params.get("status") == "DONE" else [])
+        assert request.url.path.endswith("/tasks") and request.method == "POST"
+        assert json.loads(request.content)["assigneeId"] == assignee["id"]
+        return httpx.Response(201, json={"id": "synthetic-task"})
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_type(
+        transport=httpx.MockTransport(respond), **kwargs))
+    credential = router.prepare(proposal)
+    assert router.send(proposal, credential, "synthetic-job", now()) == "synthetic-task"
+    assert router.verify_delivery(proposal, "synthetic-task")
+    record["assigneeId"] = None
+    assert not router.verify_delivery(proposal, "synthetic-task")
+    members.clear()
+    with pytest.raises(ApprovalChanged):
+        router.prepare(proposal)
+    config["family_task"]["default_assignee"] = dict(assignee, id=str(uuid.uuid4()))
+    with pytest.raises(ApprovalChanged):
+        router.prepare(proposal)
+    assert sum(request.method == "POST" and request.url.path.endswith("/tasks") for request in requests) == 1
+
+
 def enrolled_capture(client, revision=None):
     payload = {"operation_id": str(uuid.uuid4()), "server_id": client.get("/sync/snapshot").json()["server_id"],
                "kind": "create", "fields": {"content": "fix budget app in task board"}}
@@ -732,7 +792,8 @@ def test_http_adapters_send_only_approved_payloads_and_verify_without_writes(tmp
                 assert set(payload) == {"title", "description", "type", "priority", "dueDate", "isRepeating"}
                 return httpx.Response(200, json={"id": "task-record"})
             return httpx.Response(200, json=[dict(TASK, id="task-record", type="FAMILY", priority="MEDIUM",
-                                                 dueDate="2026-12-01T10:00:00.000Z", isRepeating=False)]
+                                                 dueDate="2026-12-01T10:00:00.000Z", isRepeating=False,
+                                                 assigneeId=None)]
                                   if request.url.params.get("status") == "DONE" else [])
         if path.endswith("/api/transactions"):
             if request.method == "POST":
