@@ -1,0 +1,215 @@
+package com.mindvoid.app
+
+import android.app.Application
+import android.os.SystemClock
+import android.view.MotionEvent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.down
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
+import androidx.compose.ui.test.up
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.WorkManager
+import androidx.work.Configuration
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.annotation.RealObject
+import org.robolectric.shadows.ShadowApplication
+import org.robolectric.shadows.ShadowDialog
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [28], application = MindVoidApp::class, shadows = [ForceConfirmationTest.WorkManagerBootstrap::class])
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class ForceConfirmationTest {
+    @Implements(Application::class)
+    class WorkManagerBootstrap : ShadowApplication() {
+        @RealObject private lateinit var application: Application
+        @Implementation
+        fun onCreate() {
+            // Robolectric does not initialize Startup's provider before Application.onCreate.
+            WorkManager.initialize(application, Configuration.Builder().build())
+        }
+    }
+
+    private val compose = createAndroidComposeRule<MainActivity>()
+    private val server = MockWebServer()
+    private val writes = CopyOnWriteArrayList<Pair<String, JSONObject>>()
+    private lateinit var app: MindVoidApp
+    private var remote = JSONObject().put("id", 7).put("title", JSONObject.NULL)
+        .put("content", "Synthetic fix").put("created_at", "2026-11-28T15:00:00Z")
+        .put("needs_action", false).put("x_pos", -100).put("y_pos", -80)
+        .put("is_locked", false).put("revision", "a".repeat(64))
+
+    private fun snapshot() = JSONObject().put("protocol", 1)
+        .put("server_id", "24c06099-1b9c-4f12-b06f-eed4a3804042")
+        .put("thoughts", JSONArray().put(remote)).put("links", JSONArray()).put("drawings", JSONArray())
+        .put("capabilities", JSONArray().put("thought_positions").put("thought_proposals"))
+
+    private fun proposals(): JSONObject {
+        val source = captureFields(remote).put("created_at", remote.getString("created_at"))
+        val record = JSONObject().put("id", "synthetic-job").put("thought_id", 7)
+            .put("source_revision", "c".repeat(64)).put("proposal_hash", "d".repeat(64))
+            .put("source", source).put("status", "proposed")
+            .put("task", JSONObject().put("title", "Synthetic task")
+                .put("description", "Only the fake API can receive this").put("priority", "MEDIUM")
+                .put("dueDate", JSONObject.NULL))
+            .put("action", JSONObject().put("kind", "family_task").put("title", "Synthetic task")
+                .put("description", "Only the fake API can receive this"))
+        val state = JSONObject().put("thought_id", 7).put("source_revision", "c".repeat(64))
+            .put("source", source).put("status", "proposed").put("completed", false)
+            .put("job_id", "synthetic-job")
+        return JSONObject().put("proposals", JSONArray().put(record))
+            .put("thought_states", JSONArray().put(state))
+    }
+
+    private val fixture = object : ExternalResource() {
+        override fun before() {
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path!!
+                    if (request.method == "GET") return when (path) {
+                        "/sync/snapshot" -> MockResponse().setBody(snapshot().toString())
+                        "/processing/proposals" -> MockResponse().setBody(proposals().toString())
+                        else -> MockResponse().setResponseCode(404)
+                    }
+                    val payload = JSONObject(request.body.readUtf8())
+                    writes.add(path to payload)
+                    return when (path) {
+                        "/sync/operations" -> {
+                            val fields = payload.getJSONObject("fields")
+                            remote = JSONObject(remote.toString()).apply {
+                                fields.keys().forEach { put(it, fields.get(it)) }
+                                put("revision", "b".repeat(64))
+                            }
+                            MockResponse().setBody(JSONObject().put("thought", remote).toString())
+                        }
+                        "/processing/thoughts/7/force" -> MockResponse().setBody("{}")
+                        else -> MockResponse().setResponseCode(409)
+                    }
+                }
+            }
+            server.start()
+            app = ApplicationProvider.getApplicationContext()
+            app.credentials.save(Connection(server.url("/").toString().trimEnd('/'), null))
+            app.store.bindIdentity(snapshot())
+            app.store.acceptSnapshot(snapshot())
+            app.store.saveProposals(proposals())
+            app.store.saveCamera(VoidCamera())
+        }
+
+        override fun after() {
+            WorkManager.getInstance(app).cancelAllWork().result.get(5, TimeUnit.SECONDS)
+            server.shutdown()
+            app.store.close()
+        }
+    }
+
+    @get:Rule val rule: RuleChain = RuleChain.outerRule(fixture).around(compose)
+
+    private fun thought() = compose.onNode(
+        hasText("Synthetic fix") and !hasAnyAncestor(isDialog()), useUnmergedTree = true)
+
+    private fun assertNoForceOrApproval() {
+        assertFalse(writes.any { it.first.contains("/force") || it.first.endsWith("/approve") })
+    }
+
+    private fun touchConfirmation(releaseOnly: Boolean) {
+        val confirmation = compose.onNodeWithText("Interpret as action").fetchSemanticsNode()
+        compose.runOnUiThread {
+            val position = confirmation.positionInWindow + Offset(
+                confirmation.size.width / 2f, confirmation.size.height / 2f)
+            val decor = ShadowDialog.getLatestDialog().window!!.decorView
+            assertTrue(position.x > 0 && position.x < decor.width && position.y > 0 && position.y < decor.height)
+            val now = SystemClock.uptimeMillis()
+            fun dispatch(action: Int, time: Long) {
+                val event = MotionEvent.obtain(now, time, action, position.x, position.y, 0)
+                try { decor.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            if (!releaseOnly) dispatch(MotionEvent.ACTION_DOWN, now)
+            dispatch(MotionEvent.ACTION_UP, now + 30)
+        }
+    }
+
+    @Test(timeout = 90000)
+    fun activityRequiresANewConfirmationTapNotTheOpeningGestureOrItsRelease() {
+        thought().performTouchInput { click(Offset(20f, centerY)) }
+        compose.onNodeWithText("Thought").assertIsDisplayed()
+        compose.onNodeWithText("Cancel").performTouchInput { click() }
+        assertNoForceOrApproval()
+
+        thought().performTouchInput { swipe(Offset(20f, centerY), Offset(70f, centerY), 300) }
+        compose.waitUntil(10000) { app.store.list().single().position.x > -100 }
+        runBlocking(Dispatchers.IO) {
+            app.syncMutex.withLock {
+                assertTrue(SyncEngine(app.store, Api(Connection(server.url("/").toString().trimEnd('/'), null))).run())
+            }
+        }
+        compose.waitForIdle()
+        assertNoForceOrApproval()
+
+        compose.onNodeWithContentDescription(ThoughtActionMark.Recommended.label, useUnmergedTree = true)
+            .performTouchInput { click() }
+        compose.onNodeWithText("Action for this thought").assertIsDisplayed()
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("Back to the Void").fetchSemanticsNodes().any { it.config.contains(
+                androidx.compose.ui.semantics.SemanticsProperties.Disabled).not() }
+        }
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
+        assertNoForceOrApproval()
+
+        thought().performTouchInput { down(Offset(20f, centerY)) }
+        compose.mainClock.advanceTimeBy(650)
+        compose.onNodeWithText("Force action").assertIsDisplayed()
+        touchConfirmation(releaseOnly = true)
+        thought().performTouchInput { up() }
+        compose.waitForIdle()
+        compose.onNodeWithText("Force action").assertIsDisplayed()
+        compose.onNodeWithText("Interpret as action").assertIsEnabled()
+        assertNoForceOrApproval()
+        compose.onNodeWithText("Cancel").performTouchInput { click() }
+        compose.onNodeWithText("Force action").assertDoesNotExist()
+        assertNoForceOrApproval()
+
+        thought().performTouchInput { longClick(Offset(20f, centerY)) }
+        compose.onNodeWithText("Force action").assertIsDisplayed()
+        assertNoForceOrApproval()
+        touchConfirmation(releaseOnly = false)
+        compose.waitUntil(10000) { writes.any { it.first == "/processing/thoughts/7/force" } }
+        compose.waitUntil(10000) { compose.onAllNodesWithText("Force action").fetchSemanticsNodes().isEmpty() }
+        val forced = writes.filter { it.first == "/processing/thoughts/7/force" }
+        assertEquals(1, forced.size)
+        assertEquals("c".repeat(64), forced.single().second.getString("source_revision"))
+        assertEquals(setOf("/sync/operations", "/processing/thoughts/7/force"), writes.map { it.first }.toSet())
+    }
+}

@@ -226,6 +226,20 @@ exercise the actual SQLite outbox across reopen, edits/deletes during unacknowle
 creates, conflict resolution, server identity changes, and reconnect after an
 accepted create's response is lost. These do not substitute for a real phone test.
 
+`ForceConfirmationTest` renders the real `MainActivity` and native confirmation
+dialog against a loopback fake API. It covers edit/drag/indicator routing, a held
+long press, release-only rejection over the confirmation button, cancellation,
+and exactly one revision-bound request after a fresh confirmation press:
+
+```bash
+./gradlew :app:testDebugUnitTest --tests com.mindvoid.app.ForceConfirmationTest
+```
+
+This does not emulate Samsung's global input dispatcher or establish the cause
+of a particular live incident. Device gesture checks require isolated or
+separately approved test records; never inject coordinates from a stale or
+invalid accessibility target into production thoughts.
+
 For a device smoke test: capture/edit/move several thoughts in airplane mode, force
 close and reopen, verify persistence, reconnect, tap Sync, and verify exactly one
 server row per capture and identical final coordinates. Pan/zoom and use home/search
