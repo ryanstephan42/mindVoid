@@ -25,19 +25,29 @@ Locked thoughts stay in place but can still have their text edited.
 **Voice thought widget:** choose **Add voice widget** in the small menu, then
 confirm in your launcher, or add mindVoid's **Voice thought** from Widgets. It
 requests a 1x1 cell; your launcher controls the actual size. Tap its microphone to
-open visible capture. On-device recognition is preferred when Android exposes it,
-with a user-granted microphone permission. Otherwise the installed phone speech
-UI is used with offline preference; that provider may use network, as disclosed
-on capture. No audio is saved or sent to the MindVoid server or a new transcription
+open a compact bottom sheet over your home screen or previous app, not the full
+Void. On-device recognition is preferred when Android exposes it. Otherwise a
+supported installed recognition service keeps capture in the same sheet with
+offline preference and a possible-network disclosure. Both request user microphone
+consent if needed. Only when no service is available, installed external speech
+UI is used; that provider may open its own screen and use network. Compact capture
+cannot be guaranteed for that external-provider fallback. No audio is saved or
+sent to the MindVoid server or a new transcription
 API. The recognizer's final nonempty result saves one ordinary thought immediately,
 using the saved Void view and existing capture/reference-time contract, then
 queues durable sync/processing under the current approval policy. Offline means
 saved/queued, not processed or delivered. Cancel, denied permission, unavailable
-speech, empty results and the 45-second timeout do not create thoughts. Leaving
-on-device capture cancels recording; a configuration change interrupts it rather
+speech, empty results and the 45-second timeout do not create thoughts. Cancel,
+Back and outside dismissal promptly stop recording and ignore late callbacks.
+Leaving service capture cancels recording; a configuration change interrupts it rather
 than covertly restarting. Delegate speech results survive ordinary recreation.
 Persistent session receipts prevent duplicate/late results from creating another
-thought, even after removal. Pinning and microphone consent remain user actions.
+thought, even after removal. Partial text is visible but never saved. A successful
+final save shows saved/queued feedback then closes the sheet without launching
+the full app. Errors remain visible with Retry/Cancel; a sync-queue error keeps
+the local saved thought and does not claim processing. Insets keep controls above
+system bars. This is a dialog-themed Activity, not an overlay permission or an
+assistant/accessibility service. Pinning and microphone consent remain user actions.
 
 Each thought has a small action indicator: a sparkle for a recommendation, a clock
 for processing/delivery, or an attention mark for missing details or a failure.
@@ -265,7 +275,10 @@ invalid accessibility target into production thoughts.
 shadows (SDK33, the installed shadow's supported minimum) to check cancellation,
 denied permission, foreground-only recording, duplicate callbacks/recreation,
 durable receipt/insertion and unchanged automatic-policy enrollment. Its
-RemoteViews preview is an actual native rendering, not a phone/launcher screenshot.
+RemoteViews and sheet previews are actual native renderings, not phone/launcher
+screenshots; the sheet example uses a labeled synthetic backdrop. Sheet checks
+cover transparent bottom wrap-content window, system insets, partial-only results,
+final-save feedback/close and Back/outside cancellation.
 Real audio recognition and the launcher's offered 1x1 size require separately
 approved user participation after installation.
 
