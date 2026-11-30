@@ -49,6 +49,14 @@ the local saved thought and does not claim processing. Insets keep controls abov
 system bars. This is a dialog-themed Activity, not an overlay permission or an
 assistant/accessibility service. Pinning and microphone consent remain user actions.
 
+**In-app dictation:** the small microphone beside **Drop** starts that same compact
+sheet without needing a widget. Your unsent typed draft stays separate and unchanged;
+voice creates a new thought, not appended draft text. Cancel/error leaves the draft
+intact. After a final save the existing Void observes the new thought automatically,
+without resetting the saved viewport or launching another full app screen. Widget
+and in-app taps share the same Activity/session safeguards, permissions and provider
+limitations. Automatic actions still follow your existing policy.
+
 Each thought has a small action indicator: a sparkle for a recommendation, a clock
 for processing/delivery, or an attention mark for missing details or a failure.
 Tap the indicator to review that thought's exact action, configured assignee and **Approve action** or

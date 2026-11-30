@@ -3,6 +3,7 @@ package com.mindvoid.app
 import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.Context
 import android.content.pm.PackageManager
 import android.database.sqlite.SQLiteException
 import android.graphics.Color
@@ -29,6 +30,12 @@ import androidx.lifecycle.Lifecycle
 import org.json.JSONObject
 
 class VoiceCaptureActivity : ComponentActivity() {
+    companion object {
+        fun captureIntent(context: Context) = Intent(context, VoiceCaptureActivity::class.java)
+            .setAction("com.mindvoid.app.VOICE_CAPTURE")
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    }
+
     private val app get() = application as MindVoidApp
     private lateinit var session: String
     private lateinit var status: TextView

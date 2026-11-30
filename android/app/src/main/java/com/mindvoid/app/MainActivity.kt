@@ -36,6 +36,7 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -62,6 +63,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -327,6 +329,20 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
                                     input()
                                 }
                             })
+                        IconButton(onClick = {
+                            try {
+                                app.store.saveCamera(camera); fitted = true
+                                focus.clearFocus()
+                                app.startActivity(VoiceCaptureActivity.captureIntent(app))
+                            } catch (failure: android.content.ActivityNotFoundException) {
+                                error = "Voice capture is unavailable; your draft is unchanged."
+                            } catch (failure: android.database.sqlite.SQLiteException) {
+                                error = "Could not preserve your view: ${failure.message}"
+                            }
+                        }) {
+                            Icon(painterResource(R.drawable.ic_voice), contentDescription = "Dictate a thought",
+                                tint = Color(0xFFCBD5E1), modifier = Modifier.size(22.dp))
+                        }
                         TextButton(onClick = ::drop, enabled = draft.isNotBlank() && draft.length <= 10000) {
                             Text("Drop")
                         }

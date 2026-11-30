@@ -1,6 +1,11 @@
 package com.mindvoid.app
 
 import android.app.Application
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.ResolveInfo
+import android.speech.RecognizerIntent
 import android.os.SystemClock
 import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
@@ -21,6 +26,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.up
 import androidx.test.core.app.ApplicationProvider
@@ -42,6 +48,8 @@ import org.junit.rules.ExternalResource
 import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Robolectric
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.Implementation
@@ -51,6 +59,9 @@ import org.robolectric.shadows.ShadowApplication
 import org.robolectric.shadows.ShadowDialog
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.io.File
+import java.time.Duration
+import android.os.Looper
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], application = MindVoidApp::class, shadows = [ForceConfirmationTest.WorkManagerBootstrap::class])
@@ -191,6 +202,72 @@ class ForceConfirmationTest {
                 !it.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
             }
         }
+    }
+
+    @Test(timeout = 90000)
+    fun inAppMicUsesSameSheetPreservingDraftViewportAndExactlyOneFinalThought() {
+        val draft = compose.onNodeWithContentDescription("What's on your mind?")
+        draft.performTextReplacement("Unsent synthetic draft")
+        compose.onNodeWithContentDescription("Dictate a thought").assertIsDisplayed().performTouchInput { click() }
+        val intent = shadowOf(app).nextStartedActivity
+        assertEquals(VoiceCaptureActivity.captureIntent(app).component, intent.component)
+        assertEquals("com.mindvoid.app.VOICE_CAPTURE", intent.action)
+        val camera = app.store.metadata("camera")
+        draft.assertTextEquals("Unsent synthetic draft")
+        shadowOf(app.packageManager).addResolveInfoForIntent(
+            Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH),
+            ResolveInfo().apply { activityInfo = ActivityInfo().apply {
+                packageName = "synthetic.speech"; name = "synthetic.speech.Capture"
+            } })
+        val canceled = Robolectric.buildActivity(VoiceCaptureActivity::class.java, intent).setup()
+        fun speechRequest(activity: Activity): org.robolectric.shadows.ShadowActivity.IntentForResult? {
+            while (true) {
+                val next = shadowOf(activity).nextStartedActivityForResult ?: return null
+                if (next.intent.action == RecognizerIntent.ACTION_RECOGNIZE_SPEECH) return next
+            }
+        }
+        assertNotNull(speechRequest(canceled.get()))
+        canceled.get().onBackPressedDispatcher.onBackPressed()
+        canceled.pause().stop().destroy()
+        draft.assertTextEquals("Unsent synthetic draft")
+        assertEquals(1, app.store.list().size)
+        assertEquals(camera, app.store.metadata("camera"))
+        app.store.beginVoiceSession(retry = true)
+        runBlocking { app.syncMutex.lock() }
+        try {
+            val capture = Robolectric.buildActivity(VoiceCaptureActivity::class.java, intent).setup()
+            val request = speechRequest(capture.get())!!
+            capture.newIntent(intent)
+            assertNull(speechRequest(capture.get()))
+            val result = Intent().putStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS,
+                arrayListOf("New synthetic dictated thought"))
+            compose.runOnUiThread {
+                capture.get().onActivityResult(request.requestCode, Activity.RESULT_OK, result)
+                capture.get().onActivityResult(request.requestCode, Activity.RESULT_OK, result)
+            }
+            assertEquals("request=${request.requestCode}, session=${app.store.metadata("voice_session")}, " +
+                "capture=${capture.get().isFinishing}", 2, app.store.list().size)
+            compose.waitUntil(10000) { app.store.list().size == 2 }
+            compose.onNodeWithText("New synthetic dictated thought").assertIsDisplayed()
+            draft.assertTextEquals("Unsent synthetic draft")
+            assertEquals(camera, app.store.metadata("camera"))
+            System.getenv("MINDVOID_INAPP_MIC_PREVIEW")?.let { path ->
+                compose.runOnUiThread {
+                    val decor = compose.activity.window.decorView
+                    val image = android.graphics.Bitmap.createBitmap(decor.width, decor.height,
+                        android.graphics.Bitmap.Config.ARGB_8888)
+                    decor.draw(android.graphics.Canvas(image))
+                    File(path).outputStream().use {
+                        image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+            }
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1500))
+            assertTrue(capture.get().isFinishing)
+            capture.pause().stop().destroy()
+            draft.assertTextEquals("Unsent synthetic draft")
+            assertEquals(camera, app.store.metadata("camera"))
+        } finally { app.syncMutex.unlock() }
     }
 
     @Test(timeout = 90000)

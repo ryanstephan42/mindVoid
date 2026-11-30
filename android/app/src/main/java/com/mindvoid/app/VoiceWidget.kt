@@ -5,7 +5,6 @@ import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.widget.RemoteViews
 import android.widget.Toast
 
@@ -16,9 +15,7 @@ class VoiceWidget : AppWidgetProvider() {
 
     companion object {
         fun views(context: Context, id: Int): RemoteViews {
-            val intent = Intent(context, VoiceCaptureActivity::class.java)
-                .setAction("com.mindvoid.app.VOICE_CAPTURE")
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            val intent = VoiceCaptureActivity.captureIntent(context)
             return RemoteViews(context.packageName, R.layout.voice_widget).apply {
                 setOnClickPendingIntent(R.id.voice_button, PendingIntent.getActivity(context, id, intent,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
