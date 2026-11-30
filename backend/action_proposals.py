@@ -32,7 +32,10 @@ def details(kind, value):
         "github_issue": {"repository"},
         "reminder": {"timezone"},
     }
-    if kind not in fields or not isinstance(value, dict) or set(value) != fields[kind]:
+    if kind not in fields or not isinstance(value, dict):
+        raise ProposalInvalid("Action details have an invalid shape")
+    allowed = (fields[kind], fields[kind] | {"inferences"}) if kind == "calendar_event" else (fields[kind],)
+    if set(value) not in allowed:
         raise ProposalInvalid("Action details have an invalid shape")
     result = dict(value)
     if kind in ("calendar_event", "reminder"):
@@ -48,6 +51,27 @@ def details(kind, value):
             raise ProposalInvalid("Calendar end must be after start")
         if not isinstance(value["location"], str) or len(value["location"]) > 500:
             raise ProposalInvalid("Calendar location is invalid")
+        if "inferences" in value:
+            inferred = value["inferences"]
+            if (not isinstance(inferred, dict) or not inferred
+                    or not set(inferred) <= {"time_of_day", "duration"}):
+                raise ProposalInvalid("Calendar inference metadata is invalid")
+            for field, entry in inferred.items():
+                keys = {"value", "reason"} if field == "time_of_day" else {"minutes", "reason"}
+                if (not isinstance(entry, dict) or set(entry) != keys or not isinstance(entry["reason"], str)
+                        or not 1 <= len(entry["reason"].strip()) <= 200):
+                    raise ProposalInvalid("Calendar inference needs a bounded explanation")
+                if field == "time_of_day":
+                    expected = "AM" if datetime.fromisoformat(result["start_at"]).astimezone(
+                        ZoneInfo(value["timezone"])).hour < 12 else "PM"
+                    if entry["value"] != expected:
+                        raise ProposalInvalid("Inferred AM/PM must match the event start")
+                else:
+                    minutes = entry["minutes"]
+                    actual = (datetime.fromisoformat(result["end_at"]) -
+                              datetime.fromisoformat(result["start_at"])).total_seconds() / 60
+                    if type(minutes) is not int or not 1 <= minutes <= 720 or minutes != actual:
+                        raise ProposalInvalid("Inferred duration must match the event and be 1-720 minutes")
     if kind == "budget_entry":
         try:
             if not isinstance(value["date"], str) or date.fromisoformat(value["date"]).isoformat() != value["date"]:

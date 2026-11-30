@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from copilot_classifier import ClassificationError, classify_thought, parse_response, date_context
+from copilot_classifier import ClassificationError, classify_thought, parse_response, date_context, validate_proposal
 
 
 def response(proposal, *, requests=None):
@@ -81,3 +81,22 @@ def test_relative_dates_use_capture_day_in_new_york_across_month_boundary():
                         "America/New_York")["relative_date_hints"] == {"the 31st": "2026-05-31"}
     assert date_context("the 15th of March 2027", reference,
                         "America/New_York")["relative_date_hints"] == {}
+
+
+@pytest.mark.parametrize("inferences,valid", [
+    ({"time_of_day": {"value": "PM", "reason": "Daytime clinic"},
+      "duration": {"minutes": 60, "reason": "One-hour fallback"}}, True),
+    ({"time_of_day": {"value": "AM", "reason": "Wrong meridiem"}}, False),
+    ({"duration": {"minutes": 30, "reason": "Does not match end"}}, False),
+    ({"duration": {"minutes": True, "reason": "Not integer minutes"}}, False),
+    ({"location": {"value": "Clinic", "reason": "Not authorized"}}, False),
+])
+def test_calendar_inferences_are_bounded_and_match_exact_event(inferences, valid):
+    value = task(kind="calendar_event", due_at=None, details={
+        "start_at": "2026-12-02T21:00:00Z", "end_at": "2026-12-02T22:00:00Z",
+        "timezone": "America/New_York", "location": "", "inferences": inferences})
+    if valid:
+        assert validate_proposal(value)["details"]["inferences"] == inferences
+    else:
+        with pytest.raises(ClassificationError):
+            validate_proposal(value)

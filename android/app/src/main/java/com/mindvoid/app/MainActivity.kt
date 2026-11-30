@@ -117,6 +117,7 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
     var search by remember { mutableStateOf(false) }
     var details by remember { mutableStateOf(false) }
     var editor by remember { mutableStateOf<InboxItem?>(null) }
+    var clarificationQuestion by remember { mutableStateOf<String?>(null) }
     var settings by remember { mutableStateOf(false) }
     var proposals by remember { mutableStateOf(false) }
     var reviewThought by remember { mutableStateOf<InboxItem?>(null) }
@@ -362,16 +363,24 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
     }
     if (editor != null) {
         val current = editor
-        Editor(current, onDismiss = { editor = null }, onRemove = { deleting = current; editor = null }) { title, content, action ->
+        val question = clarificationQuestion
+        Editor(current, clarification = question,
+            onDismiss = { editor = null; clarificationQuestion = null },
+            onRemove = { deleting = current; editor = null; clarificationQuestion = null }) { title, content, action ->
             mutate {
-                app.store.save(current?.id, title, content, action, expected = current)
+                val id = app.store.save(current?.id, title, content, action, expected = current)
                 editor = null
+                clarificationQuestion = null
+                if (question != null) {
+                    reviewThought = app.store.list().first { it.id == id }
+                    proposals = true
+                }
             }
         }
     }
     if (settings) ServerSettings(app, onDismiss = { settings = false })
     if (proposals) ProposalReview(app, reviewThought,
-        onEdit = { proposals = false; editor = it },
+        onEdit = { item, question -> proposals = false; editor = item; clarificationQuestion = question },
         onDismiss = { proposals = false; reviewThought = null })
     if (issuePlans) IssuePlanReview(app, onDismiss = { issuePlans = false })
     forceThought?.let { current ->
@@ -439,7 +448,7 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
 }
 
 @Composable
-private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (InboxItem) -> Unit, onDismiss: () -> Unit) {
+private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (InboxItem, String) -> Unit, onDismiss: () -> Unit) {
     val version by app.store.changes.collectAsState()
     val saved = remember(version) { app.store.metadata("proposals")?.let(::JSONObject) }
     val array = saved?.optJSONArray("proposals")
@@ -452,6 +461,8 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
     }
     val proposed = records.singleOrNull { it.optString("status") == "proposed" }
         ?.takeIf { it.optJSONObject("action") != null && proposalMatchesLocal(it, current) }
+    val clarification = records.singleOrNull { it.optString("status") == "needs_details" }
+    val question = clarification?.optJSONObject("proposal")?.getString("reason")
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var recoveryId by remember { mutableStateOf<String?>(null) }
@@ -497,7 +508,13 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
         title = { Text(if (thought == null) "Action recovery" else "Action for this thought") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                question?.let {
+                    Text("Action needs details", style = MaterialTheme.typography.titleMedium)
+                    Text(it, color = Color(0xFFFBBF24))
+                    Text("Update the complete thought with your answer. It will be reconsidered for manual approval; nothing is created now.")
+                }
                 Text(if (thought == null) "Failures and uncertain deliveries need verification; no blind retry creates another action."
+                    else if (question != null) "No action has been approved or delivered."
                     else "Approve or deny this action, or return to the Void and decide later.")
                 app.store.metadata("proposal_refresh_error")?.takeIf { it.isNotBlank() }?.let {
                     Text(it, color = Color(0xFFFCA5A5))
@@ -520,6 +537,7 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                 }
                 error?.let { Text(it, color = Color(0xFFFCA5A5), modifier = Modifier.padding(top = 12.dp)) }
                 if (records.isEmpty()) Text(if (busy) "Checking..." else if (thought == null) "No action failures to review."
+                    else if (current?.dirty == true) "Updated thought saved locally; waiting for sync and consideration."
                     else "No current action to review. Long-press this thought to force interpretation.",
                     modifier = Modifier.padding(top = 12.dp))
                 records.forEach { record ->
@@ -527,7 +545,8 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                     val action = record.optJSONObject("action")
                     val kind = action?.optString("kind") ?: "family_task"
                     val status = record.getString("status")
-                    Text(task?.optString("title") ?: action?.optString("title") ?: "Considering a thought",
+                    Text(task?.optString("title") ?: action?.optString("title")
+                        ?: if (status == "needs_details") "Clarification required" else "Considering a thought",
                         style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 20.dp))
                     task?.let {
                         Text(it.getString("description"))
@@ -538,11 +557,17 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                         Text("No repeating schedule. A due date is not a notification promise.")
                     }
                     if (task == null && action != null) ActionSummary(action)
+                    if (status == "proposed" && current != null &&
+                        action?.optJSONObject("details")?.optJSONObject("inferences") != null) {
+                        TextButton(enabled = !busy, onClick = {
+                            onEdit(current, "Replace any inferred time or duration with explicit values in the complete thought.")
+                        }) { Text("Correct inferred details") }
+                    }
                     record.optJSONObject("source")?.let {
                         Text("From: ${it.getString("content")}", maxLines = 4, modifier = Modifier.padding(top = 8.dp))
                     }
                     if (record.isNull("source")) Text("Result from an earlier or deleted thought, not a current suggestion.")
-                    record.optJSONObject("proposal")?.optString("reason")?.let { Text(it) }
+                    if (status != "needs_details") record.optJSONObject("proposal")?.optString("reason")?.let { Text(it) }
                     action?.optJSONObject("destination")?.optString("label")?.let { Text("Destination: $it") }
                     if (!record.isNull("external_id")) Text("Destination reference: ${record.getString("external_id")}")
                     if (record.optString("approval_mode") == "automatic") Text("Approved by your opt-in automatic policy")
@@ -567,8 +592,6 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                     })
                     if (!record.isNull("error")) Text(record.getString("error"), color = Color(0xFFFCA5A5))
                     if (!record.isNull("notice_error")) Text(record.getString("notice_error"), color = Color(0xFFFCA5A5))
-                    if (status == "needs_details" && current != null) TextButton(enabled = !busy,
-                        onClick = { onEdit(current) }) { Text("Add missing details") }
                     if (status == "failed") TextButton(enabled = !busy,
                         onClick = { refresh(record, "retry") }) { Text("Retry processing") }
                     if (record.optString("notice_status") == "failed") TextButton(enabled = !busy,
@@ -599,11 +622,13 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
             if (proposed != null) Row {
                 TextButton(enabled = !busy, onClick = { refresh(proposed, "approve") }) { Text("Approve action") }
                 TextButton(enabled = !busy, onClick = { refresh(proposed) }) { Text("Deny") }
+            } else if (question != null && current != null) {
+                TextButton(enabled = !busy, onClick = { onEdit(current, question) }) { Text("Add missing details") }
             } else TextButton(enabled = !busy, onClick = onDismiss) { Text("Back to the Void") }
         },
         dismissButton = {
-            TextButton(enabled = !busy, onClick = { if (proposed != null) onDismiss() else refresh() }) {
-                Text(if (proposed != null) "Back to the Void" else "Refresh")
+            TextButton(enabled = !busy, onClick = { if (proposed != null || question != null) onDismiss() else refresh() }) {
+                Text(if (proposed != null || question != null) "Back to the Void" else "Refresh")
             }
         })
 }
@@ -683,6 +708,7 @@ private fun ActionPreferences(app: MindVoidApp, onDismiss: () -> Unit) {
 
 @Composable
 private fun Editor(item: InboxItem?, onDismiss: () -> Unit, onRemove: () -> Unit,
+                   clarification: String? = null,
                    onSave: (String, String, Boolean) -> Unit) {
     var title by remember(item?.id) {
         mutableStateOf(if (item == null || item.local.isNull("title")) "" else item.local.optString("title"))
@@ -690,10 +716,18 @@ private fun Editor(item: InboxItem?, onDismiss: () -> Unit, onRemove: () -> Unit
     var content by remember(item?.id) { mutableStateOf(item?.local?.getString("content").orEmpty()) }
     var action by remember(item?.id) { mutableStateOf(item?.local?.optBoolean("needs_action") ?: false) }
     var more by remember { mutableStateOf(false) }
-    val valid = content.isNotBlank() && content.length <= 10000 && title.length <= 200
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Thought") },
+    val changed = item == null || content != item.local.getString("content") ||
+        title != item.local.optString("title").takeUnless { item.local.isNull("title") }.orEmpty() ||
+        action != item.local.optBoolean("needs_action")
+    val valid = content.isNotBlank() && content.length <= 10000 && title.length <= 200 &&
+        (clarification == null || changed)
+    AlertDialog(onDismissRequest = onDismiss, title = { Text(if (clarification == null) "Thought" else "Complete action details") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                clarification?.let {
+                    Text(it, color = Color(0xFFFBBF24))
+                    Text("Add your answer to the complete thought below. Saving requests review, not approval.")
+                }
                 OutlinedTextField(content, { content = it },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 280.dp),
                     isError = content.length > 10000)
@@ -711,7 +745,9 @@ private fun Editor(item: InboxItem?, onDismiss: () -> Unit, onRemove: () -> Unit
                 }
             }
         },
-        confirmButton = { Button(onClick = { onSave(title, content, action) }, enabled = valid) { Text("Keep") } },
+        confirmButton = { Button(onClick = { onSave(title, content, action) }, enabled = valid) {
+            Text(if (clarification == null) "Keep" else "Save and review")
+        } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
 }
 

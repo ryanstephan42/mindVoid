@@ -6,6 +6,7 @@ import android.view.MotionEvent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.down
 import androidx.compose.ui.test.hasAnyAncestor
@@ -17,6 +18,9 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.up
 import androidx.test.core.app.ApplicationProvider
@@ -68,6 +72,9 @@ class ForceConfirmationTest {
     private val server = MockWebServer()
     private val writes = CopyOnWriteArrayList<Pair<String, JSONObject>>()
     private lateinit var app: MindVoidApp
+    private var needsDetails = false
+    private var inferredCalendar = false
+    private val clarificationQuestion = "Which full date should the appointment have?"
     private var remote = JSONObject().put("id", 7).put("title", JSONObject.NULL)
         .put("content", "Synthetic fix").put("created_at", "2026-11-28T15:00:00Z")
         .put("needs_action", false).put("x_pos", -100).put("y_pos", -80)
@@ -92,6 +99,18 @@ class ForceConfirmationTest {
         val state = JSONObject().put("thought_id", 7).put("source_revision", "c".repeat(64))
             .put("source", source).put("status", "proposed").put("completed", false)
             .put("job_id", "synthetic-job")
+        if (inferredCalendar) record.put("task", JSONObject.NULL).put("action", JSONObject()
+            .put("kind", "calendar_event").put("title", "Doctor appointment").put("description", "Synthetic calendar")
+            .put("details", JSONObject().put("start_at", "2026-12-02T21:00:00Z")
+                .put("end_at", "2026-12-02T22:00:00Z").put("timezone", "America/New_York").put("location", "")
+                .put("inferences", JSONObject().put("time_of_day", JSONObject()
+                    .put("value", "PM").put("reason", "Daytime clinic"))
+                    .put("duration", JSONObject().put("minutes", 60).put("reason", "One-hour fallback")))))
+        if (needsDetails) {
+            record.put("status", "needs_details").put("task", JSONObject.NULL).put("action", JSONObject.NULL)
+                .put("proposal", JSONObject().put("kind", "clarification").put("reason", clarificationQuestion))
+            state.put("status", "needs_details")
+        }
         return JSONObject().put("proposals", JSONArray().put(record))
             .put("thought_states", JSONArray().put(state))
     }
@@ -115,6 +134,7 @@ class ForceConfirmationTest {
                                 fields.keys().forEach { put(it, fields.get(it)) }
                                 put("revision", "b".repeat(64))
                             }
+                            if (fields.has("content")) needsDetails = false
                             MockResponse().setBody(JSONObject().put("thought", remote).toString())
                         }
                         "/processing/thoughts/7/force" -> MockResponse().setBody("{}")
@@ -171,6 +191,59 @@ class ForceConfirmationTest {
                 !it.config.contains(androidx.compose.ui.semantics.SemanticsProperties.Disabled)
             }
         }
+    }
+
+    @Test(timeout = 90000)
+    fun inferredCalendarReviewDisplaysGuessesAndOffersExplicitCorrection() {
+        compose.runOnUiThread {
+            inferredCalendar = true
+            app.store.saveProposals(proposals())
+        }
+        compose.onNodeWithContentDescription(ThoughtActionMark.Recommended.label, useUnmergedTree = true)
+            .performTouchInput { click() }
+        waitForReview()
+        compose.onNodeWithText("Inferred PM: Daytime clinic").assertExists()
+        compose.onNodeWithText("Inferred duration: 60 minutes. One-hour fallback").assertExists()
+        compose.onNodeWithText("Correct inferred details").performScrollTo().assertIsEnabled()
+            .performTouchInput { click() }
+        compose.mainClock.advanceTimeBy(500)
+        compose.onNodeWithText("Complete action details").assertIsDisplayed()
+        compose.onNodeWithText("Save and review").assertIsNotEnabled()
+        assertNoForceOrApproval()
+        compose.onNodeWithText("Cancel").performTouchInput { click() }
+    }
+
+    @Test(timeout = 90000)
+    fun clarificationShowsQuestionAndReturnsEditedThoughtToManualReview() {
+        compose.runOnUiThread {
+            needsDetails = true
+            app.store.saveProposals(proposals())
+        }
+        compose.onNodeWithContentDescription(ThoughtActionMark.NeedsDetails.label, useUnmergedTree = true)
+            .performTouchInput { click() }
+        waitForReview()
+        compose.onNodeWithText(clarificationQuestion).assertIsDisplayed()
+        compose.onNodeWithText("Approve action").assertDoesNotExist()
+        compose.onNodeWithText("Add missing details").assertIsDisplayed().assertIsEnabled().performTouchInput { click() }
+        compose.mainClock.advanceTimeBy(500)
+        compose.onNodeWithText("Complete action details").assertIsDisplayed()
+        compose.onNodeWithText(clarificationQuestion).assertIsDisplayed()
+        compose.onNodeWithText("Save and review").assertIsNotEnabled()
+        compose.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement(
+            "Doctor appointment December 2, 2026 at 4 PM for 30 minutes")
+        compose.onNodeWithText("Save and review").assertIsEnabled().performTouchInput { click() }
+        compose.mainClock.advanceTimeBy(500)
+        compose.onNodeWithText("Action for this thought").assertIsDisplayed()
+        compose.waitUntil(10000) { writes.any { it.first == "/sync/operations" && it.second.has("fields") &&
+            it.second.getJSONObject("fields").optString("content").contains("4 PM") } }
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("Approve action").fetchSemanticsNodes().isNotEmpty()
+        }
+        waitForReview()
+        compose.onNodeWithText("Approve action").assertIsDisplayed().assertIsEnabled()
+        assertNoForceOrApproval()
+        assertFalse(writes.any { it.second.has("approval_policy_revision") })
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
     }
 
     @Test(timeout = 90000)

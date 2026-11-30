@@ -269,6 +269,21 @@ RemoteViews preview is an actual native rendering, not a phone/launcher screensh
 Real audio recognition and the launcher's offered 1x1 size require separately
 approved user participation after installation.
 
+**Calendar interpretation:** explicit AM/PM and duration/end time are preserved.
+When absent, context can infer AM/PM (a doctor appointment at 4 normally means
+4 PM, unlike a night-shift event) and a reasonable duration, using one hour when
+unknown. Review labels each inference and its reason; **Correct inferred details**
+lets you replace guesses in a pending proposal with explicit text. Complete
+inferred events can be created by the current future-capture automatic policy.
+An unqualified date like "on the 2nd" still needs its month/year, not a guessed
+calendar date. Its attention indicator opens the focused clarification question.
+**Add missing details** keeps that question alongside the original text; update
+the complete thought and choose **Save and review**. Review remains open while
+the edited thought syncs and is reconsidered. The new proposal requires manual
+approval even when future-capture automatic approval is enabled. An unchanged
+answer cannot trigger repeated reconsideration. Nothing is created merely by
+opening the question or saving the edit. Ordinary thought editing still uses Keep.
+
 For a device smoke test: capture/edit/move several thoughts in airplane mode, force
 close and reopen, verify persistence, reconnect, tap Sync, and verify exactly one
 server row per capture and identical final coordinates. Pan/zoom and use home/search

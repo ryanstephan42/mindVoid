@@ -137,6 +137,15 @@ def classify_thought(title, content, *, executable="copilot", timeout=90, refere
             f"Enabled kinds: {json.dumps(enabled)}. Default timezone: {config['timezone']}. "
             "For calendar_event add details with start_at/end_at (exact ISO8601 instants), "
             "timezone and location (empty if none); due_at must be null. "
+            "For calendar times with missing AM/PM infer from the actual event context: a doctor's "
+            "appointment at 4 normally means 4 PM, while a night-shift event may mean 4 AM. "
+            "Preserve explicitly supplied AM/PM/24-hour time and duration/end time. Infer a reasonable "
+            "duration for the event; if duration is unknown default to 60 minutes. Only inferred "
+            "durations must be between 1 and 720 minutes. Include optional details.inferences ONLY "
+            "for guessed fields, using time_of_day:{value:AM or PM,reason:short contextual explanation} "
+            "and/or duration:{minutes:integer,reason:short explanation including the 1-hour fallback "
+            "when used}. These are the only inference keys; they must match start_at/end_at. "
+            "Never infer missing month/year/date, attendees or location from this permission. "
             "For budget_entry add details date (YYYY-MM-DD), amount (positive USD decimal text), "
             "currency (USD) and category (explicit existing category); due_at must be null. "
             "Never suggest debt, balance or account adjustments. "
@@ -151,7 +160,7 @@ def classify_thought(title, content, *, executable="copilot", timeout=90, refere
             f"Allowed issue repositories: {json.dumps(config.get('github_issue', {}).get('repositories', []))}. "
             f"Allowed expense categories: {json.dumps([name for name in config.get('budget_entry', {}).get('categories', []) if name.lower() != 'uncategorized'])}. "
             "Use the configured timezone for local dates/times, including explicit relative dates, "
-            "but never invent a time, duration, expense amount or category. "
+            "but never invent an event's hour/date, expense amount or category. "
         )
     prompt = (
         "You classify one thought for a proposal-only family task inbox. "
@@ -170,27 +179,39 @@ def classify_thought(title, content, *, executable="copilot", timeout=90, refere
         "do not request an expense or issue creation. 'The budget app feels frustrating' is a reflection, "
         "not a task. Action verbs such as make, fix and take with a concrete object suggest a todo, "
         "including action phrasing within a sentence; quotations, negations and reflections are not commands. "
-        "Date/day phrases suggest calendar intent when describing an appointment or event. A todo "
+        "Date/day phrases suggest calendar intent when describing an appointment or event, including "
+        "brief noun phrases such as 'Doctors appointment on the 2nd at 4'. Missing event fields require "
+        "clarification, not none or a generic task. For calendar events an unqualified ordinal day does "
+        "not confirm month/year: ask for the full date. A bare hour such as 'at 4' can use contextual "
+        "AM/PM inference and an inferred duration (60 minutes if unknown); disclose both in inferences. "
+        "An explicit month/day uses its next occurrence against the "
+        "capture reference when year is omitted; show the resolved date in the proposal. Reflections "
+        "about past appointments are not instructions to schedule another. A todo "
         "with a deadline remains a family_task; do not turn every date mention into a calendar event. "
         "Dollar signs hint expenses only in actual spending/expense-entry intent, not prices, "
         "hypothetical purchases, earnings or a software bug about dollar signs. Mixed date/expense "
         "intent needs contextual interpretation, not keyword precedence. Do not invent expense date/category "
-        "or event time/duration. Ask clarification when critical fields or intended action are ambiguous. "
+        "or event date/hour. Calendar AM/PM and duration may use the specified contextual inference "
+        "policy; otherwise ask clarification when critical fields or intended action are ambiguous. "
         "For none or clarification use empty title and description and null due_at. "
         "For a concrete family task/reminder propose one task, with a due date only "
         "when the thought gives an unambiguous date and timezone. Do not invent an "
         "assignee, urgency, recurrence or a notification delivery promise. "
-        "No action will occur without separate human approval of the exact proposal. "
+        "You do not approve actions. The server enforces either explicit approval of the exact proposal "
+        "or the user's enabled future-capture automatic policy. Do not claim that manual approval is "
+        "always required or that an action has already executed. "
         + ("The user deliberately requested forced actionable interpretation. Try to identify actionable "
            "intent even in a vague wish, but return clarification for missing intent or critical details. "
-           "This mode is NOT approval, permission to run tools or permission to invent facts. "
+           "This mode is NOT approval or permission to run tools; only the specified calendar "
+           "AM/PM and duration inference policy is allowed. "
            if forced else "This is ordinary capture consideration, not forced interpretation. ") +
         ("" if config else "The only allowed kinds are none, clarification and family_task. ") +
         additional +
         "Resolve relative dates against this fixed capture reference, never the worker/retry time. "
         "Hints only resolve mentioned phrases, never authorize an action or supply missing times. "
-        "Next weekday means its strictly upcoming occurrence; the ordinal means its next date on/after "
-        "the reference, unless the thought supplies an explicit month/year. Date context: " +
+        "Next weekday means its strictly upcoming occurrence. Ordinal hints are candidate dates, not "
+        "a confirmed calendar month/year; they may resolve todo deadlines, but calendar events need "
+        "clarification when only an ordinal day is supplied. Date context: " +
         json.dumps(date_context(title + "\n" + content, reference,
                                 config.get("timezone", "America/New_York"))) + ". "
         "The complete allowed kind vocabulary for THIS request is " + json.dumps(allowed) + ". "
@@ -200,12 +221,13 @@ def classify_thought(title, content, *, executable="copilot", timeout=90, refere
         "For an expense, summarize its purpose in title, such as Groceries expense. "
         "Only none and clarification must use empty title AND empty description. "
         "Clarification is an internal structured result, not an external action or plain-text answer. "
-        "For example, missing appointment time MUST return exactly this shape: "
+        "For example, missing appointment date or hour MUST return exactly this shape: "
         '{"kind":"clarification","title":"","description":"","due_at":null,'
-        '"reason":"What start time and duration should this appointment have?"}. '
+        '"reason":"What full date and hour should this appointment have?"}. '
         "Every clarification question belongs in reason; never return prose, a tool request or details. "
         + ("FORCED MODE: none is forbidden. If no action can be safely inferred, ask what concrete action "
-           "the user intends using the clarification JSON shape. Do not fabricate an action or invent missing fields. "
+           "the user intends using the clarification JSON shape. Do not fabricate an action or invent fields "
+           "beyond the permitted calendar AM/PM and duration inferences. "
            if forced else "ORDINARY MODE: nonactionable reflections/quotes/negations remain none. ") +
         "Thought JSON: " + json.dumps({"title": title, "content": content})
     )

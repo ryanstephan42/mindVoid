@@ -435,6 +435,69 @@ def policy(client, enabled):
     return response.json()
 
 
+def test_calendar_clarification_edit_stays_manual_and_rejects_stale_approval(auto_flow):
+    client, sessions, actions, processor, _, _ = auto_flow
+    enabled = policy(client, True)
+    processor.classifier = lambda *_, **__: {
+        "kind": "clarification", "title": "", "description": "", "due_at": None,
+        "reason": "Which full date should the appointment have?"}
+    created = client.post("/sync/operations", json={
+        "operation_id": str(uuid.uuid4()), "server_id": client.get("/sync/snapshot").json()["server_id"],
+        "kind": "create", "fields": {"content": "Doctors appointment on the 2nd at 4"},
+        "approval_policy_revision": enabled["revision"]}).json()["thought"]
+    processor.run_once()
+    original = proposals(client)[0]
+    assert original["status"] == "needs_details" and original["action"] is None
+    assert not processor.run_once() and actions.calls == []
+    assert client.post(f"/processing/proposals/{original['id']}/approve",
+                       json=decision(original)).status_code == 409
+    processor.classifier = lambda *_, **__: {
+        "kind": "calendar_event", "title": "Doctor appointment", "description": "Doctor appointment",
+        "due_at": None, "reason": "Complete appointment date, AM/PM and duration",
+        "details": {"start_at": "2026-12-02T21:00:00Z", "end_at": "2026-12-02T21:30:00Z",
+                    "timezone": "America/New_York", "location": ""}}
+    assert client.put(f"/thoughts/{created['id']}", json={
+        "content": "Doctors appointment December 2, 2026 at 4 PM for 30 minutes"}).status_code == 200
+    processor.run_once()
+    clarified = proposals(client)[0]
+    assert clarified["status"] == "proposed" and clarified["action"]["kind"] == "calendar_event"
+    assert clarified["source_revision"] != original["source_revision"]
+    assert not processor.run_once() and actions.calls == []
+    with sessions() as db:
+        assert db.query(ActionApprovalAuditModel).count() == 0
+    assert client.post(f"/processing/proposals/{original['id']}/approve",
+                       json=decision(original)).status_code == 409
+    assert client.post(f"/processing/proposals/{clarified['id']}/approve",
+                       json=decision(clarified)).status_code == 200
+    processor.run_once()
+    assert actions.calls == ["calendar_event"]
+
+
+def test_inferred_calendar_metadata_is_bound_to_automatic_approval_audit(auto_flow):
+    client, sessions, actions, processor, _, _ = auto_flow
+    enabled = policy(client, True)
+    inferred = {"time_of_day": {"value": "PM", "reason": "Daytime doctor's appointment"},
+                "duration": {"minutes": 60, "reason": "One-hour fallback"}}
+    processor.classifier = lambda *_, **__: {
+        "kind": "calendar_event", "title": "Doctor appointment", "description": "Doctor appointment",
+        "due_at": None, "reason": "Explicit date/hour with disclosed calendar inferences",
+        "details": {"start_at": "2026-12-02T21:00:00Z", "end_at": "2026-12-02T22:00:00Z",
+                    "timezone": "America/New_York", "location": "", "inferences": inferred}}
+    client.post("/sync/operations", json={
+        "operation_id": str(uuid.uuid4()), "server_id": client.get("/sync/snapshot").json()["server_id"],
+        "kind": "create", "fields": {"content": "Doctor appointment December 2 at 4"},
+        "approval_policy_revision": enabled["revision"]}).raise_for_status()
+    processor.run_once()
+    record = proposals(client)[0]
+    assert record["status"] == "approved" and record["action"]["details"]["inferences"] == inferred
+    with sessions() as db:
+        audit = db.query(ActionApprovalAuditModel).one()
+        assert audit.mode == "automatic" and audit.proposal_hash == record["proposal_hash"]
+        assert json.loads(db.get(ProcessingJobModel, record["id"]).proposal)["details"]["inferences"] == inferred
+    processor.run_once()
+    assert actions.calls == ["calendar_event"]
+
+
 def test_default_assignee_is_bound_and_changed_assignment_invalidates_policy(auto_flow):
     client, _, actions, processor, path, config = auto_flow
     assignee = {"id": str(uuid.uuid4()), "name": "Test member"}

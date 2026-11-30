@@ -20,6 +20,15 @@ internal fun ActionSummary(action: JSONObject) {
             Text("From: ${actionTime(detail.getString("start_at"), zone)}")
             Text("Until: ${actionTime(detail.getString("end_at"), zone)}")
             Text("Location: ${detail.getString("location").ifEmpty { "None" }}")
+            detail.optJSONObject("inferences")?.let { inferred ->
+                inferred.optJSONObject("time_of_day")?.let {
+                    Text("Inferred ${it.getString("value")}: ${it.getString("reason")}")
+                }
+                inferred.optJSONObject("duration")?.let {
+                    Text("Inferred duration: ${it.getInt("minutes")} minutes. ${it.getString("reason")}")
+                }
+                Text("If an inferred value is wrong, edit the thought with explicit values and review again.")
+            }
             action.optJSONObject("destination")?.optJSONArray("accounts")?.let {
                 Text("Recipients: ${it.length()} configured family calendars")
             }

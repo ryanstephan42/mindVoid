@@ -184,6 +184,24 @@ retried. Current-thought actions cannot be hidden this way. The additive
 `processing_recovery_archives` table retains the archive decision in database
 backups; rolling back to an older server may display the entry again.
 
+### Calendar clarification
+
+Appointments may infer contextual AM/PM and a reasonable duration (one hour when
+unknown), preserving explicit values. Optional calendar `details.inferences`
+records the guessed meridiem and/or duration with bounded reasons; validation
+requires the guesses to match the exact event start/end and limits inferred
+durations to 1-720 minutes. The metadata is covered by the proposal hash and
+automatic/manual approval audit, displayed in Android review and correctable
+before manual approval. Complete inferred future-capture events may execute under
+the user's enabled automatic policy; this does not reapprove existing thoughts.
+Missing dates/hour still return clarification rather than a substitute task.
+Android shows the question at the top of thought review
+and carries it into **Add missing details**, then returns **Save and review** to
+the selected thought. An unqualified ordinal day is not a confirmed calendar
+month/year. Edited thoughts are reconsidered without
+new-capture policy enrollment and require manual approval of their new exact
+source/destination hash.
+
 ### Default family-task assignee
 
 Set `family_task.default_assignee` in the existing private action configuration to
