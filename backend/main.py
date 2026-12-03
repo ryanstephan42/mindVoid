@@ -1045,6 +1045,7 @@ class ProposalDecision(BaseModel):
     source_revision: str = Field(min_length=64, max_length=64)
     proposal_hash: str = Field(min_length=64, max_length=64)
     kind: Optional[str] = Field(default=None, min_length=3, max_length=40)
+    list_type: Optional[str] = Field(default=None, min_length=3, max_length=40)
 
 
 @app.get("/processing/proposals", dependencies=[Depends(require_auth)])
@@ -1109,6 +1110,9 @@ def decide_proposal(job_id: str, decision: ProposalDecision, db: Session, approv
         kind = proposal["kind"]
         if decision.kind != kind and (kind != "family_task" or decision.kind is not None):
             raise HTTPException(409, detail="Update the review client to acknowledge this action kind before approving")
+        if (kind == "family_task" and proposal.get("details")
+                and decision.list_type != proposal["details"]["list_type"]):
+            raise HTTPException(409, detail="Review and acknowledge the exact named task list before approving")
     if proposal and proposal.get("destination"):
         from action_proposals import configuration, destination, ProposalInvalid
         try:
@@ -1285,7 +1289,7 @@ def cleanup_completed_thoughts(request: CompletedThoughtCleanup, db: Session = D
     return result
 
 
-AUTO_APPROVAL_KINDS = {"family_task", "calendar_event", "budget_entry", "github_issue", "reminder"}
+AUTO_APPROVAL_KINDS = {"family_task", "grocery_item", "calendar_event", "budget_entry", "github_issue", "reminder"}
 
 
 def auto_approval_status(db: Session):
@@ -1306,16 +1310,23 @@ def auto_approval_status(db: Session):
             if kind == "family_task" and "default_assignee" in settings:
                 from action_proposals import destination
                 values["default_assignee"] = destination({"kind": kind}, config)["assignee"]
+            if kind == "family_task" and "list_types" in settings:
+                from action_proposals import task_list_types
+                values["list_types"] = task_list_types(settings)
             kinds.append(kind)
             if kind == "github_issue":
                 destinations.append("GitHub issues: " + ", ".join(settings["repositories"]))
             elif kind == "calendar_event":
                 destinations.append(f"Nextcloud: {settings['calendar']}, {len(settings['accounts'])} calendars")
             else:
-                destinations.append({"family_task": "Family task board", "budget_entry": "Shared USD expense ledger",
+                destinations.append({"family_task": "Family task board", "grocery_item": "Shared Grocery List (no assignee)",
+                                     "budget_entry": "Shared USD expense ledger",
                                      "reminder": "Configured Matrix family inbox"}[kind])
                 if kind == "family_task" and "default_assignee" in values:
                     destinations[-1] += " - assigned to " + values["default_assignee"]["name"]
+                if kind == "family_task" and values.get("list_types"):
+                    from action_proposals import TASK_LISTS
+                    destinations[-1] += "; named lists: " + ", ".join(TASK_LISTS[key] for key in values["list_types"])
         fingerprint = hashlib.sha256(canonical_json(public).encode()).hexdigest()
     except (OSError, ValueError, KeyError) as error:
         warning = "Action configuration needs attention; automatic approvals are inactive"

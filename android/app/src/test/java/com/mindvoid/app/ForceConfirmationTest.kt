@@ -85,6 +85,7 @@ class ForceConfirmationTest {
     private lateinit var app: MindVoidApp
     private var needsDetails = false
     private var inferredCalendar = false
+    private var namedList: String? = null
     private val clarificationQuestion = "Which full date should the appointment have?"
     private var remote = JSONObject().put("id", 7).put("title", JSONObject.NULL)
         .put("content", "Synthetic fix").put("created_at", "2026-11-28T15:00:00Z")
@@ -117,6 +118,22 @@ class ForceConfirmationTest {
                 .put("inferences", JSONObject().put("time_of_day", JSONObject()
                     .put("value", "PM").put("reason", "Daytime clinic"))
                     .put("duration", JSONObject().put("minutes", 60).put("reason", "One-hour fallback")))))
+        namedList?.let { type ->
+            val action = record.getJSONObject("action")
+            if (type == "GROCERY") {
+                record.put("task", JSONObject.NULL)
+                action.put("kind", "grocery_item").put("title", "Air filters")
+                    .put("description", "Add air filters to the shared grocery list.")
+                    .put("details", JSONObject().put("name", "air filters").put("quantity", "2")
+                        .put("details", "20 x 20"))
+                    .put("destination", JSONObject().put("label", "Grocery List").put("list_type", type))
+            } else {
+                record.getJSONObject("task").put("type", type)
+                action.put("details", JSONObject().put("list_type", type))
+                    .put("destination", JSONObject().put("label", "Gift Ideas").put("list_type", type)
+                        .put("assignee", JSONObject().put("name", "Test member")))
+            }
+        }
         if (needsDetails) {
             record.put("status", "needs_details").put("task", JSONObject.NULL).put("action", JSONObject.NULL)
                 .put("proposal", JSONObject().put("kind", "clarification").put("reason", clarificationQuestion))
@@ -268,6 +285,50 @@ class ForceConfirmationTest {
             draft.assertTextEquals("Unsent synthetic draft")
             assertEquals(camera, app.store.metadata("camera"))
         } finally { app.syncMutex.unlock() }
+    }
+
+    @Test(timeout = 90000)
+    fun namedListReviewShowsGroceryItemNotTodoAndTypedTaskAssignment() {
+        compose.runOnUiThread {
+            namedList = "GROCERY"
+            app.store.saveProposals(proposals())
+        }
+        compose.onNodeWithContentDescription(ThoughtActionMark.Recommended.label, useUnmergedTree = true)
+            .performTouchInput { click() }
+        waitForReview()
+        compose.onNodeWithText("Item: air filters").assertExists()
+        compose.onNodeWithText("Quantity: 2").assertExists()
+        compose.onNodeWithText("Details: 20 x 20").assertExists()
+        compose.onNodeWithText("Shared grocery item, not an assigned todo.").assertExists()
+        compose.onNodeWithText("Unassigned").assertDoesNotExist()
+        compose.onNodeWithText("Approve action").assertIsEnabled()
+        System.getenv("MINDVOID_LIST_PREVIEW")?.let { path ->
+            compose.runOnUiThread {
+                val decor = ShadowDialog.getLatestDialog().window!!.decorView
+                val image = android.graphics.Bitmap.createBitmap(decor.width, decor.height,
+                    android.graphics.Bitmap.Config.ARGB_8888)
+                decor.draw(android.graphics.Canvas(image))
+                File(path).outputStream().use { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            }
+        }
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
+        compose.runOnUiThread {
+            namedList = "GIFT"
+            app.store.saveProposals(proposals())
+        }
+        compose.onNodeWithContentDescription(ThoughtActionMark.Recommended.label, useUnmergedTree = true)
+            .performTouchInput { click() }
+        waitForReview()
+        compose.onNodeWithText("Gift Ideas - medium priority").assertExists()
+        compose.onNodeWithText("Assigned to: Test member").assertExists()
+        assertNoForceOrApproval()
+        compose.onNodeWithText("Approve action").performTouchInput { click() }
+        compose.waitUntil(10000) { writes.any { it.first.endsWith("/approve") } }
+        val approval = writes.single { it.first.endsWith("/approve") }.second
+        assertEquals("family_task", approval.getString("kind"))
+        assertEquals("GIFT", approval.getString("list_type"))
+        waitForReview()
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
     }
 
     @Test(timeout = 90000)

@@ -524,7 +524,7 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
                 }
             }
             record.optJSONObject("action")?.let { action ->
-                check(action.getString("kind") in setOf("family_task", "calendar_event", "budget_entry",
+                check(action.getString("kind") in setOf("family_task", "grocery_item", "calendar_event", "budget_entry",
                     "github_issue", "reminder")) { "Unsupported proposed action" }
                 if (action.getString("kind") == "family_task") {
                     check(record.optJSONObject("task") != null) { "Missing family-task payload" }
@@ -533,6 +533,24 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
                 (if (action.getString("kind") == "family_task") action.optJSONObject("details")
                     else action.getJSONObject("details"))?.let { detail ->
                     when (action.getString("kind")) {
+                        "family_task" -> {
+                            val type = detail.getString("list_type")
+                            check(type in setOf("GIFT", "TRAVEL", "MAINTENANCE", "CHORE") &&
+                                record.getJSONObject("task").getString("type") == type &&
+                                action.getJSONObject("destination").getString("list_type") == type) {
+                                "Inconsistent task list destination"
+                            }
+                        }
+                        "grocery_item" -> {
+                            check(detail.getString("name").isNotBlank() && action.isNull("due_at") &&
+                                action.getJSONObject("destination").getString("list_type") == "GROCERY") {
+                                "Invalid grocery item destination"
+                            }
+                            for (field in listOf("quantity", "details")) {
+                                check(detail.has(field) && (detail.isNull(field) ||
+                                    detail.get(field) is String)) { "Invalid grocery item details" }
+                            }
+                        }
                         "calendar_event" -> {
                             java.time.Instant.parse(detail.getString("start_at"))
                             java.time.Instant.parse(detail.getString("end_at"))

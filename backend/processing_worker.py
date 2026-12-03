@@ -160,6 +160,9 @@ class Processor:
                     title, content, reference_time=reference, forced=forced), forced=forced)
                 if self.integrations is not None:
                     proposal = self.integrations.bind(proposal)
+                elif proposal["kind"] == "grocery_item" or (
+                        proposal["kind"] == "family_task" and proposal.get("details")):
+                    raise IntegrationUnavailable("Named lists require explicitly configured action integrations")
             except (ClassificationError, IntegrationUnavailable) as error:
                 self.retry(job_id, token, str(error))
                 return True

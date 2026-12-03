@@ -8,7 +8,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from pathlib import Path
-from action_proposals import ProposalInvalid, configuration, details
+from action_proposals import ProposalInvalid, configuration, details, task_list_types
 
 
 class ClassificationError(RuntimeError):
@@ -16,11 +16,15 @@ class ClassificationError(RuntimeError):
 
 
 def validate_proposal(value, *, forced=False):
-    kinds = {"none", "clarification", "family_task", "calendar_event", "budget_entry", "github_issue", "reminder"}
+    kinds = {"none", "clarification", "family_task", "grocery_item",
+             "calendar_event", "budget_entry", "github_issue", "reminder"}
     basic = {"kind", "title", "description", "due_at", "reason"}
-    if not isinstance(value, dict) or set(value) != (
-        basic if value.get("kind") in ("none", "clarification", "family_task") else basic | {"details"}
-    ):
+    if not isinstance(value, dict):
+        raise ClassificationError("Classifier returned an invalid proposal shape")
+    shapes = ((basic, basic | {"details"}) if value.get("kind") == "family_task"
+              else (basic,) if value.get("kind") in ("none", "clarification")
+              else (basic | {"details"},))
+    if set(value) not in shapes:
         raise ClassificationError("Classifier returned an invalid proposal shape")
     if value["kind"] not in kinds:
         raise ClassificationError("Classifier returned an unsupported action")
@@ -55,7 +59,7 @@ def validate_proposal(value, *, forced=False):
             raise ClassificationError(str(error)) from error
     if value["kind"] == "reminder" and value["due_at"] is None:
         raise ClassificationError("Scheduled reminder needs an exact delivery time")
-    if value["kind"] in ("calendar_event", "budget_entry", "github_issue") and value["due_at"] is not None:
+    if value["kind"] in ("grocery_item", "calendar_event", "budget_entry", "github_issue") and value["due_at"] is not None:
         raise ClassificationError("This action must use its kind-specific date fields")
     return value
 
@@ -130,11 +134,32 @@ def classify_thought(title, content, *, executable="copilot", timeout=90, refere
         raise ClassificationError("Action configuration needs server attention") from error
     additional = ""
     allowed = ["clarification"] + ([] if forced else ["none"])
-    allowed += sorted(set(config) & {"family_task", "calendar_event", "budget_entry", "github_issue", "reminder"}) if config else ["family_task"]
+    external_kinds = {"family_task", "grocery_item", "calendar_event", "budget_entry", "github_issue", "reminder"}
+    allowed += sorted(set(config) & external_kinds) if config else ["family_task"]
     if config:
-        enabled = sorted(set(config) & {"family_task", "calendar_event", "budget_entry", "github_issue", "reminder"})
+        enabled = sorted(set(config) & external_kinds)
+        try:
+            lists = task_list_types(config.get("family_task", {}))
+        except ProposalInvalid as error:
+            raise ClassificationError("Task list configuration needs server attention") from error
         additional = (
             f"Enabled kinds: {json.dumps(enabled)}. Default timezone: {config['timezone']}. "
+            f"Enabled shared Task list types: {json.dumps(lists)}. "
+            "Explicit additions to named lists take precedence over a generic todo: "
+            "'Add air filters to grocery list' or 'put milk on the shopping list' is grocery_item. "
+            "Shopping/grocery/groceries list are aliases of Grocery List. For grocery_item use details "
+            "{name:the item itself without add-to-list wording,quantity:explicit quantity text or null,"
+            "details:explicit extra item details or null}; due_at must be null. Never add assignee or category. "
+            "For explicit additions to gift/gifts/gift ideas list use family_task with details "
+            "{list_type:GIFT}; travel list -> TRAVEL; home/home maintenance list -> MAINTENANCE; "
+            "chore/chores list -> CHORE. Use only enabled shared Task list types. For these typed Task "
+            "entries the title is the actual item/work (without add-to-list boilerplate), with any "
+            "explicit quantity/extra details retained in description. Use singular/plural and case naturally. "
+            "Ordinary todos remain family_task WITHOUT details. Do not select PRIVATE or invent containers. "
+            "If a requested named list is not enabled/recognized or multiple destinations are ambiguous, "
+            "ask clarification; NEVER substitute a FAMILY todo or a different list. A list mention alone "
+            "does not request an addition: 'fix grocery list bug' and 'add shopping feature' are ordinary "
+            "software todos, not items. Reflections, quoted commands and negated additions are not commands. "
             "For calendar_event add details with start_at/end_at (exact ISO8601 instants), "
             "timezone and location (empty if none); due_at must be null. "
             "For calendar times with missing AM/PM infer from the actual event context: a doctor's "
@@ -152,7 +177,8 @@ def classify_thought(title, content, *, executable="copilot", timeout=90, refere
             "For github_issue add details.repository from the allowlist; due_at must be null. "
             "For reminder add details.timezone and due_at as the exact scheduled delivery instant. "
             "An explicit request to notify at a stated time is reminder, not merely a due-dated family_task. "
-            "For none/clarification/family_task do not add details. Choose at most one concrete action; "
+            "For none/clarification do not add details; family_task details are ONLY for an enabled named "
+            "Task list, never a generic todo. Choose at most one concrete action; "
             "Required details depend on the kind: expense amount/category/date, explicit issue repository, "
             "and scheduled event/notification times are not prerequisites for a family_task. "
             "If an intended specialized action lacks required details, return clarification with a "
@@ -215,7 +241,7 @@ def classify_thought(title, content, *, executable="copilot", timeout=90, refere
         json.dumps(date_context(title + "\n" + content, reference,
                                 config.get("timezone", "America/New_York"))) + ". "
         "The complete allowed kind vocabulary for THIS request is " + json.dumps(allowed) + ". "
-        "For EVERY external action kind (family_task, calendar_event, budget_entry, github_issue, reminder), "
+        "For EVERY external action kind (family_task, grocery_item, calendar_event, budget_entry, github_issue, reminder), "
         "title MUST be a nonempty generated summary, even when the input thought has no title. "
         "Do not copy the empty title/description of an internal result into an external action. "
         "For an expense, summarize its purpose in title, such as Groceries expense. "

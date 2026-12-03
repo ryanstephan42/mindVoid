@@ -13,6 +13,18 @@ class ProposalInvalid(ValueError):
     pass
 
 
+TASK_LISTS = {"GIFT": "Gift Ideas", "TRAVEL": "Travel",
+              "MAINTENANCE": "Home Maintenance", "CHORE": "Chore Board"}
+
+
+def task_list_types(settings):
+    values = settings.get("list_types", [])
+    if (not isinstance(values, list) or any(not isinstance(value, str) or value not in TASK_LISTS
+                                           for value in values) or len(values) != len(set(values))):
+        raise ProposalInvalid("Task list types must be distinct supported shared board views")
+    return sorted(values)
+
+
 def instant(value):
     if not isinstance(value, str) or len(value) > 40:
         raise ProposalInvalid("Action time must be an ISO8601 timestamp")
@@ -27,6 +39,8 @@ def instant(value):
 
 def details(kind, value):
     fields = {
+        "family_task": {"list_type"},
+        "grocery_item": {"name", "quantity", "details"},
         "calendar_event": {"start_at", "end_at", "timezone", "location"},
         "budget_entry": {"date", "amount", "currency", "category"},
         "github_issue": {"repository"},
@@ -38,6 +52,16 @@ def details(kind, value):
     if set(value) not in allowed:
         raise ProposalInvalid("Action details have an invalid shape")
     result = dict(value)
+    if kind == "family_task" and (not isinstance(value["list_type"], str) or value["list_type"] not in TASK_LISTS):
+        raise ProposalInvalid("Task list must be a supported shared board view")
+    if kind == "grocery_item":
+        if not isinstance(value["name"], str) or not 1 <= len(value["name"].strip()) <= 200:
+            raise ProposalInvalid("Grocery item needs a bounded nonempty name")
+        for field, maximum in (("quantity", 200), ("details", 2000)):
+            text = value[field]
+            if text is not None and (not isinstance(text, str) or not 1 <= len(text.strip()) <= maximum):
+                raise ProposalInvalid("Grocery quantity/details must be nonempty text or null")
+        result["name"] = value["name"].strip()
     if kind in ("calendar_event", "reminder"):
         if not isinstance(value["timezone"], str) or len(value["timezone"]) > 80:
             raise ProposalInvalid("Action timezone is invalid")
@@ -120,6 +144,11 @@ def destination(proposal, config):
         raise ProposalInvalid("This action integration is not configured")
     if kind == "family_task":
         result = {"kind": kind, "url": settings["url"], "label": "Family task board"}
+        if proposal.get("details") is not None:
+            list_type = details(kind, proposal["details"])["list_type"]
+            if list_type not in task_list_types(settings):
+                raise ProposalInvalid("Requested task list is not configured; review available destinations")
+            result.update(list_type=list_type, label=TASK_LISTS[list_type], username=settings["username"])
         if "default_assignee" in settings:
             assignee = settings["default_assignee"]
             if (not isinstance(assignee, dict) or set(assignee) != {"id", "name"}
@@ -134,6 +163,9 @@ def destination(proposal, config):
                 raise ProposalInvalid("Default task assignee ID must be a canonical member UUID")
             result["assignee"] = dict(assignee)
         return result
+    if kind == "grocery_item":
+        return {"kind": kind, "url": settings["url"], "label": "Grocery List",
+                "list_type": "GROCERY", "username": settings["username"]}
     if kind == "calendar_event":
         accounts = sorted(settings["accounts"])
         if not accounts:
@@ -183,7 +215,8 @@ def family_task_payload(proposal):
     if proposal["kind"] != "family_task":
         return None
     payload = {"title": proposal["title"], "description": proposal["description"],
-               "type": "FAMILY", "priority": "MEDIUM", "dueDate": proposal["due_at"],
+               "type": proposal.get("details", {}).get("list_type", "FAMILY"),
+               "priority": "MEDIUM", "dueDate": proposal["due_at"],
                "isRepeating": False}
     assignee = proposal.get("destination", {}).get("assignee")
     if assignee is not None:

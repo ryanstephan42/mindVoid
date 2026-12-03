@@ -100,3 +100,22 @@ def test_calendar_inferences_are_bounded_and_match_exact_event(inferences, valid
     else:
         with pytest.raises(ClassificationError):
             validate_proposal(value)
+
+
+@pytest.mark.parametrize("detail", [
+    {"name": "", "quantity": None, "details": None},
+    {"name": "Milk", "quantity": 2, "details": None},
+    {"name": "Milk", "quantity": None, "details": None, "assigneeId": "invented"},
+])
+def test_grocery_contract_rejects_empty_items_and_invented_fields(detail):
+    with pytest.raises(ClassificationError):
+        validate_proposal(task(kind="grocery_item", due_at=None, details=detail))
+
+
+@pytest.mark.parametrize("list_type", ["GIFT", "TRAVEL", "MAINTENANCE", "CHORE"])
+def test_named_task_lists_are_explicit_and_never_implicit_family_destinations(list_type):
+    result = validate_proposal(task(details={"list_type": list_type}))
+    assert result["details"] == {"list_type": list_type}
+    for unsupported in ("PRIVATE", "FAMILY", "HOME", "SHOPPING", [], None):
+        with pytest.raises(ClassificationError):
+            validate_proposal(task(details={"list_type": unsupported}))

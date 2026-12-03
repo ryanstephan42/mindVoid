@@ -64,6 +64,8 @@ def decision(proposal):
     result = {key: proposal[key] for key in ("source_revision", "proposal_hash")}
     if proposal.get("action") and proposal["action"]["kind"] != "family_task":
         result["kind"] = proposal["action"]["kind"]
+    if proposal.get("action") and proposal["action"]["kind"] == "family_task" and proposal["action"]["details"]:
+        result.update(kind="family_task", list_type=proposal["action"]["details"]["list_type"])
     return result
 
 
@@ -516,6 +518,127 @@ def test_default_assignee_is_bound_and_changed_assignment_invalidates_policy(aut
     assert current["enabled"] and not current["effective"]
     assert current["configuration_hash"] != enabled["configuration_hash"]
     assert proposals(client)[0]["proposal_hash"] == stored_hash
+
+
+@pytest.mark.parametrize("kind,list_type", [
+    ("grocery_item", None), ("family_task", "GIFT"), ("family_task", "TRAVEL"),
+    ("family_task", "MAINTENANCE"), ("family_task", "CHORE"),
+])
+def test_named_list_scope_needs_reconfirmation_and_never_replays_backlog(auto_flow, kind, list_type):
+    client, sessions, actions, processor, path, config = auto_flow
+    old_policy = policy(client, True)
+    old = enrolled_capture(client, old_policy["revision"])
+    assignee = {"id": str(uuid.uuid4()), "name": "Test member"}
+    config["family_task"].update(username="test", default_assignee=assignee,
+                                 list_types=["GIFT", "TRAVEL", "MAINTENANCE", "CHORE"])
+    config["grocery_item"] = {"url": "http://127.0.0.1:5123", "username": "test", "password": "unused"}
+    path.write_text(json.dumps(config))
+    changed = client.get("/processing/auto-approval").json()
+    assert changed["enabled"] and not changed["effective"]
+    assert changed["configuration_hash"] != old_policy["configuration_hash"]
+    assert client.post("/processing/auto-approval", json={
+        "enabled": True, "revision": old_policy["revision"],
+        "configuration_hash": old_policy["configuration_hash"]}).status_code == 409
+    current = policy(client, True)
+    future = enrolled_capture(client, current["revision"])
+    chosen = dict(TASK, kind=kind, title="Air filters", due_at=None, details=(
+        {"list_type": list_type} if list_type else {"name": "Air filters", "quantity": "2", "details": None}))
+    processor.classifier = lambda *_, **__: chosen
+    processor.run_once()
+    processor.run_once()
+    records = {record["thought_id"]: record for record in proposals(client)}
+    assert records[old]["status"] == "proposed" and records[future]["status"] == "approved"
+    record = records[future]
+    if kind == "family_task":
+        assert record["task"]["type"] == list_type and record["task"]["assigneeId"] == assignee["id"]
+        legacy = {key: records[old][key] for key in ("source_revision", "proposal_hash")}
+        assert client.post(f"/processing/proposals/{records[old]['id']}/approve",
+                           json=dict(legacy, kind="family_task")).status_code == 409
+    else:
+        assert record["task"] is None and "assignee" not in record["action"]["destination"]
+    processor.run_once()
+    assert actions.calls == [kind]
+    assert next(record for record in proposals(client) if record["thought_id"] == future)["completed"]
+    assert not processor.run_once()
+    with sessions() as db:
+        audit = db.query(ActionApprovalAuditModel).one()
+        assert audit.mode == "automatic" and audit.policy_revision == current["revision"]
+        assert audit.proposal_hash == record["proposal_hash"]
+    if list_type:
+        config["family_task"]["list_types"].remove(list_type)
+    else:
+        config["grocery_item"]["username"] = "different-account"
+    path.write_text(json.dumps(config))
+    assert client.post(f"/processing/proposals/{records[old]['id']}/approve",
+                       json=decision(records[old])).status_code in (409, 503)
+
+
+@pytest.mark.parametrize("lose_response", [False, True])
+@pytest.mark.parametrize("list_type", [None, "GIFT", "TRAVEL", "MAINTENANCE", "CHORE"])
+def test_list_adapters_single_post_exact_destination_and_read_only_recovery(monkeypatch, list_type, lose_response):
+    assignee = {"id": str(uuid.uuid4()), "name": "Test member"}
+    settings = {"url": "http://127.0.0.1:5123", "username": "test", "password": "unused"}
+    config = {"family_task": dict(settings, list_types=list_type and [list_type] or [],
+                                  default_assignee=assignee), "grocery_item": settings}
+    kind = "family_task" if list_type else "grocery_item"
+    detail = {"list_type": list_type} if list_type else {"name": "Air filters", "quantity": "2", "details": None}
+    router = ActionRouter(config)
+    proposal = router.bind(validate_proposal(dict(TASK, kind=kind, title="Air filters", due_at=None, details=detail)))
+    record, requests = {}, []
+    client_type = httpx.Client
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path.endswith("/login"):
+            return httpx.Response(200, json={"token": "synthetic", "user": {"username": "test"}})
+        if request.url.path.endswith("/users"):
+            return httpx.Response(200, json=[assignee])
+        assert request.url.path == ("/api/tasks" if list_type else "/api/grocery")
+        if list_type:
+            assert request.url.params.get("assignedToMe") is None
+        if request.method == "GET":
+            if list_type:
+                assert request.url.params.get("type") == list_type
+            return httpx.Response(200, json=[record] if record else [])
+        assert request.method == "POST"
+        body = json.loads(request.content)
+        if list_type:
+            assert body["type"] == list_type and body["assigneeId"] == assignee["id"]
+            record.update(body, id="exact-record")
+            result = record
+        else:
+            assert body == {"items": [detail]} and "assigneeId" not in body["items"][0]
+            record.update(detail, id="exact-record", completed=False, category="Provider category")
+            result = [record]
+        if lose_response:
+            raise httpx.ReadTimeout("Lost response after write", request=request)
+        return httpx.Response(201, json=result)
+
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_type(
+        transport=httpx.MockTransport(respond), **kwargs))
+    token = router.prepare(proposal)
+    if lose_response:
+        with pytest.raises(DeliveryUncertain):
+            router.send(proposal, token, "synthetic-action", now())
+    else:
+        assert router.send(proposal, token, "synthetic-action", now()) == "exact-record"
+    assert router.verify_delivery(proposal, "exact-record")
+    assert not router.verify_delivery(proposal, "different-record")
+    record["description" if list_type else "quantity"] = "changed"
+    assert not router.verify_delivery(proposal, "exact-record")
+    assert sum(request.method == "POST" and not request.url.path.endswith("/login")
+               for request in requests) == 1
+
+
+def test_legacy_taskboard_cannot_send_unconfigured_grocery_or_typed_list(flow):
+    client, _, board, processor = flow
+    for kind, detail in (("grocery_item", {"name": "Milk", "quantity": None, "details": None}),
+                         ("family_task", {"list_type": "GIFT"})):
+        processor.classifier = lambda *_, **__: dict(TASK, kind=kind, due_at=None, details=detail)
+        create(client)
+        assert processor.run_once()
+    assert all(record["status"] == "queued" and record["action"] is None for record in proposals(client))
+    assert board.calls == []
 
 
 def test_dispatch_validates_bound_member_and_posts_only_that_assignee(monkeypatch):

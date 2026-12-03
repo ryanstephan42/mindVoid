@@ -82,7 +82,7 @@ class ActionRouter:
         settings = self.config[kind]
         try:
             checked_url(settings.get("url", "https://api.github.com"), authenticated=kind != "budget_entry")
-            if kind == "family_task":
+            if kind in ("family_task", "grocery_item"):
                 with httpx.Client(timeout=15, follow_redirects=False) as client:
                     body = read_json(client.post(settings["url"].rstrip("/") + "/api/users/login",
                                                 json={"username": settings["username"],
@@ -90,6 +90,20 @@ class ActionRouter:
                     token = body.get("token")
                     if not isinstance(token, str) or not token:
                         raise IntegrationUnavailable("Task-board login returned an invalid token")
+                    if "list_type" in proposal["destination"]:
+                        user = body.get("user")
+                        if not isinstance(user, dict) or user.get("username") != settings["username"]:
+                            raise ApprovalChanged("Configured list account changed; review the destination")
+                        path = "/api/grocery" if kind == "grocery_item" else "/api/tasks"
+                        params = {} if kind == "grocery_item" else {"type": proposal["destination"]["list_type"]}
+                        response = client.get(settings["url"].rstrip("/") + path, params=params,
+                                              headers={"Authorization": "Bearer " + token})
+                        response.raise_for_status()
+                        records = response.json()
+                        if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+                            raise ValueError("Invalid shared list response")
+                        if kind == "family_task" and any(record.get("type") != params["type"] for record in records):
+                            raise ApprovalChanged("Task-board list filter changed; review the destination")
                     assignee = proposal["destination"].get("assignee")
                     if assignee is not None:
                         response = client.get(settings["url"].rstrip("/") + "/api/users",
@@ -126,6 +140,19 @@ class ActionRouter:
                     body = read_json(client.post(settings["url"].rstrip("/") + "/api/tasks", json=payload,
                                                 headers={"Authorization": "Bearer " + credential}))
                     result = body.get("id")
+                    if proposal.get("details") and (body.get("type") != payload["type"]
+                                                    or body.get("assigneeId") != payload.get("assigneeId")):
+                        raise ValueError("Receiver did not confirm the approved task list/assignee")
+                elif kind == "grocery_item":
+                    response = client.post(settings["url"].rstrip("/") + "/api/grocery",
+                                           json={"items": [proposal["details"]]},
+                                           headers={"Authorization": "Bearer " + credential})
+                    response.raise_for_status()
+                    records = response.json()
+                    if (not isinstance(records, list) or len(records) != 1
+                            or not self.grocery_matches(records[0], proposal) or records[0].get("completed") is not False):
+                        raise ValueError("Receiver did not confirm exactly one approved grocery item")
+                    result = records[0].get("id")
                 elif kind == "budget_entry":
                     detail = proposal["details"]
                     payload = {"date": detail["date"], "description": proposal["description"],
@@ -199,6 +226,8 @@ class ActionRouter:
                 if kind == "family_task":
                     records = []
                     for params in ({}, {"status": "DONE"}):
+                        if proposal.get("details"):
+                            params = dict(params, type=proposal["details"]["list_type"])
                         response = client.get(settings["url"].rstrip("/") + "/api/tasks", params=params,
                                               headers={"Authorization": "Bearer " + credential})
                         response.raise_for_status()
@@ -213,11 +242,21 @@ class ActionRouter:
                                        == datetime.fromisoformat(proposal["due_at"]))
                     return bool(record and record.get("title") == proposal["title"]
                                 and record.get("description") == proposal["description"]
-                                and record.get("type") == "FAMILY" and record.get("priority") == "MEDIUM"
+                                and record.get("type") == family_task_payload(proposal)["type"]
+                                and record.get("priority") == "MEDIUM"
                                 and record.get("isRepeating") is False
                                 and "assigneeId" in record
                                 and record["assigneeId"] == family_task_payload(proposal).get("assigneeId")
                                 and due_matches)
+                if kind == "grocery_item":
+                    response = client.get(settings["url"].rstrip("/") + "/api/grocery",
+                                          headers={"Authorization": "Bearer " + credential})
+                    response.raise_for_status()
+                    records = response.json()
+                    if not isinstance(records, list) or any(not isinstance(item, dict) for item in records):
+                        raise ValueError("Invalid grocery list")
+                    matches = [record for record in records if record.get("id") == reference]
+                    return len(matches) == 1 and self.grocery_matches(matches[0], proposal)
                 if kind == "budget_entry":
                     detail = proposal["details"]
                     response = client.get(settings["url"].rstrip("/") + "/api/transactions", params={
@@ -237,6 +276,7 @@ class ActionRouter:
                     repository, number = reference.rsplit("#", 1)
                     if repository != proposal["destination"]["repository"] or not number.isdecimal():
                         return False
+
                     record = read_json(client.get(f"https://api.github.com/repos/{repository}/issues/{number}",
                                                   headers={"Authorization": "Bearer " + credential}))
                     return ("pull_request" not in record and record.get("title") == proposal["title"]
@@ -272,3 +312,8 @@ class ActionRouter:
         except (httpx.HTTPError, ValueError, KeyError, TypeError, InvalidOperation) as error:
             raise IntegrationUnavailable("Could not verify the exact delivered action; no retry was performed") from error
         return False
+
+    @staticmethod
+    def grocery_matches(record, proposal):
+        return (isinstance(record, dict) and all(field in record and record[field] == value
+                                                for field, value in proposal["details"].items()))

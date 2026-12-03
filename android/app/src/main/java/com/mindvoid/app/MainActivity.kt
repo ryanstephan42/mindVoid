@@ -505,7 +505,14 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                             val payload = JSONObject().put("source_revision", decision.getString("source_revision"))
                                 .put("proposal_hash", decision.opt("proposal_hash") ?: JSONObject.NULL)
                             if (operation == "approve") {
-                                decision.optJSONObject("action")?.let { payload.put("kind", it.getString("kind")) }
+                                decision.optJSONObject("action")?.let {
+                                    payload.put("kind", it.getString("kind"))
+                                    if (it.getString("kind") == "family_task") {
+                                        it.optJSONObject("details")?.let { detail ->
+                                            payload.put("list_type", detail.getString("list_type"))
+                                        }
+                                    }
+                                }
                             }
                             reference?.let { payload.put("reference", it) }
                             api.request("/processing/proposals/${decision.getString("id")}/$operation", payload)
@@ -566,7 +573,7 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                         style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 20.dp))
                     task?.let {
                         Text(it.getString("description"))
-                        Text("Family task - ${it.getString("priority").lowercase()} priority")
+                        Text("${action?.optJSONObject("destination")?.optString("label") ?: "Family task"} - ${it.getString("priority").lowercase()} priority")
                         Text(if (it.isNull("dueDate")) "No due date" else "Due: ${it.getString("dueDate")}")
                         val assignee = action?.optJSONObject("destination")?.optJSONObject("assignee")
                         Text(if (assignee == null) "Unassigned" else "Assigned to: ${assignee.getString("name")}")
@@ -596,6 +603,7 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                         "proposed" -> "Awaiting your approval"
                         "approved", "preparing", "sending" -> "Approved; delivery pending"
                         "done" -> when (kind) {
+                            "grocery_item" -> "Added to the shared Grocery List"
                             "calendar_event" -> "Created in the approved family calendars"
                             "budget_entry" -> "Expense recorded"
                             "github_issue" -> "GitHub issue created. Agent kickoff is a separate approval in Issue plans."

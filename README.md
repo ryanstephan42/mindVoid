@@ -215,6 +215,34 @@ and the effective automatic-policy fingerprint; the still-enabled policy must be
 explicitly reviewed/reconfirmed for the new destination. It never autoapproves
 existing backlog. Existing tasks/approved proposal payloads remain unchanged.
 
+### Named task-board lists
+
+Explicit "add X to grocery/shopping list" requests create a shared `grocery_item`,
+not an assigned todo. Its strict details contain `name`, nullable `quantity` and
+nullable `details`; quantities/extra details must come from the thought. The
+adapter sends exactly one item to `/api/grocery`; the board derives its category.
+Configure `grocery_item` with the existing household board URL/credentials.
+
+The existing Gift Ideas, Travel, Home Maintenance and Chore Board views use
+Task types `GIFT`, `TRAVEL`, `MAINTENANCE` and `CHORE`, respectively.
+Enable only approved shared views with `family_task.list_types`. Named additions
+use `family_task.details.list_type`, retain the default validated assignee, and
+post that exact type rather than `FAMILY`. Ordinary todos keep their previous
+shape and destination. Reflections, negations and software tasks mentioning lists
+are not list additions. Unknown/unconfigured or ambiguous lists ask clarification,
+never silently substitute a todo or create a container.
+
+Review displays the actual list/item and assignment. List type, account, item
+fields and destination are covered by the proposal hash and dispatch checks.
+Typed-task manual approvals must explicitly echo `kind` and `list_type`; old
+clients cannot approve them as generic family tasks.
+Adding these scopes changes the automatic-policy fingerprint: explicitly
+reconfirm the new configured destinations before automatic future captures
+resume. No backlog, old capture or existing task is converted/replayed.
+Neither board POST supports idempotency keys; uncertain delivery is never resent.
+Recovery reads the exact record ID in the approved list (active/completed task
+filters or grocery collection) and checks approved fields without another write.
+
 ### Daily backups and release signing
 
 `backend/database_backup.py` uses SQLite's backup API, including committed WAL

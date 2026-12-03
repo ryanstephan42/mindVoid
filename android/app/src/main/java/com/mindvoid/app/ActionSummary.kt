@@ -15,6 +15,12 @@ internal fun ActionSummary(action: JSONObject) {
     action.optJSONObject("destination")?.let { Text(it.optString("label")) }
     val detail = action.getJSONObject("details")
     when (action.getString("kind")) {
+        "grocery_item" -> {
+            Text("Item: ${detail.getString("name")}")
+            Text(if (detail.isNull("quantity")) "No quantity specified" else "Quantity: ${detail.getString("quantity")}")
+            if (!detail.isNull("details")) Text("Details: ${detail.getString("details")}")
+            Text("Shared grocery item, not an assigned todo.")
+        }
         "calendar_event" -> {
             val zone = detail.getString("timezone")
             Text("From: ${actionTime(detail.getString("start_at"), zone)}")

@@ -3,6 +3,12 @@
   "family_task": {
     "url": "http://127.0.0.1:5123",
     "username": "SET_PRIVATELY",
+    "password": "SET_PRIVATELY",
+    "list_types": ["GIFT", "TRAVEL", "MAINTENANCE", "CHORE"]
+  },
+  "grocery_item": {
+    "url": "http://127.0.0.1:5123",
+    "username": "SET_PRIVATELY",
     "password": "SET_PRIVATELY"
   },
   "calendar_event": {
