@@ -4,7 +4,8 @@ from unittest.mock import patch
 
 import pytest
 
-from copilot_classifier import ClassificationError, classify_thought, parse_response, date_context, validate_proposal
+from copilot_classifier import (ClassificationError, classify_thought, parse_response, date_context,
+                                validate_proposal, validate_interpretation)
 
 
 def response(proposal, *, requests=None):
@@ -119,3 +120,14 @@ def test_named_task_lists_are_explicit_and_never_implicit_family_destinations(li
     for unsupported in ("PRIVATE", "FAMILY", "HOME", "SHOPPING", [], None):
         with pytest.raises(ClassificationError):
             validate_proposal(task(details={"list_type": unsupported}))
+
+
+def test_multi_interpretation_bounds_and_empty_dump_are_strict():
+    assert parse_response(response({"actions": []})) == {"actions": []}
+    assert len(validate_interpretation({"actions": [task(), task(title="Different request") ]})["actions"]) == 2
+    for invalid in ({"actions": [task()] * 9}, {"actions": [], "approval": True},
+                    {"actions": [task(kind="none", title="", description="", due_at=None)]}):
+        with pytest.raises(ClassificationError):
+            validate_interpretation(invalid)
+    with pytest.raises(ClassificationError):
+        validate_interpretation({"actions": []}, forced=True)

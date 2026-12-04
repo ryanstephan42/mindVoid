@@ -222,3 +222,14 @@ def family_task_payload(proposal):
     if assignee is not None:
         payload["assigneeId"] = assignee["id"]
     return payload
+
+
+def receipt_link(proposal, reference):
+    if not reference or proposal["kind"] != "github_issue":
+        return None
+    repository = proposal.get("destination", {}).get("repository")
+    prefix = str(repository) + "#"
+    if not reference.startswith(prefix) or not reference[len(prefix):].isdecimal():
+        return None
+    details("github_issue", {"repository": repository})
+    return f"https://github.com/{repository}/issues/{reference[len(prefix):]}"

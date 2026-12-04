@@ -86,6 +86,12 @@ class ForceConfirmationTest {
     private var needsDetails = false
     private var inferredCalendar = false
     private var namedList: String? = null
+    private var multiReceipts = false
+    private var multipleQuestions = false
+    private var syntheticPolicy = JSONObject().put("enabled", true).put("effective", true)
+        .put("revision", 7).put("configuration_hash", "f".repeat(64))
+        .put("configured_kinds", JSONArray().put("family_task").put("calendar_event"))
+        .put("selected_kinds", JSONArray().put("family_task").put("calendar_event"))
     private val clarificationQuestion = "Which full date should the appointment have?"
     private var remote = JSONObject().put("id", 7).put("title", JSONObject.NULL)
         .put("content", "Synthetic fix").put("created_at", "2026-11-28T15:00:00Z")
@@ -139,7 +145,33 @@ class ForceConfirmationTest {
                 .put("proposal", JSONObject().put("kind", "clarification").put("reason", clarificationQuestion))
             state.put("status", "needs_details")
         }
-        return JSONObject().put("proposals", JSONArray().put(record))
+        val records = JSONArray().put(record)
+        if (multiReceipts) {
+            val held = JSONObject(record.toString()).put("id", "held-action").put("status", "held")
+                .put("task", JSONObject.NULL).put("action", JSONObject()
+                    .put("kind", "grocery_item").put("title", "Milk").put("description", "Shared grocery addition")
+                    .put("due_at", JSONObject.NULL).put("details", JSONObject().put("name", "milk")
+                        .put("quantity", JSONObject.NULL).put("details", JSONObject.NULL))
+                    .put("destination", JSONObject().put("label", "Grocery List").put("list_type", "GROCERY")))
+                .put("duplicate", JSONObject().put("hash", "e".repeat(64)).put("evidence", JSONObject()
+                    .put("coverage", JSONArray().put("Active grocery items"))
+                    .put("error", JSONObject.NULL).put("candidates", JSONArray().put(JSONObject()
+                        .put("provider_id", "existing-milk").put("title", "milk").put("state", "active")))))
+            record.put("status", "done").put("external_id", "created-task")
+            record.getJSONObject("task").put("description", "Already created, not household completed.")
+            record.getJSONObject("action").put("description", "Already created, not household completed.")
+            val proposed = JSONObject(record.toString()).put("id", "independent-action")
+                .put("status", "proposed").put("external_id", JSONObject.NULL)
+            records.put(held).put(proposed)
+            if (multipleQuestions) repeat(2) { index ->
+                records.put(JSONObject(record.toString()).put("id", "question-$index")
+                    .put("status", "needs_details").put("task", JSONObject.NULL).put("action", JSONObject.NULL)
+                    .put("external_id", JSONObject.NULL).put("proposal", JSONObject()
+                        .put("kind", "clarification").put("reason", "Missing synthetic detail $index")))
+            }
+            state.put("status", "held").put("job_id", "held-action")
+        }
+        return JSONObject().put("proposals", records)
             .put("thought_states", JSONArray().put(state))
     }
 
@@ -151,11 +183,17 @@ class ForceConfirmationTest {
                     if (request.method == "GET") return when (path) {
                         "/sync/snapshot" -> MockResponse().setBody(snapshot().toString())
                         "/processing/proposals" -> MockResponse().setBody(proposals().toString())
+                        "/processing/auto-approval" -> MockResponse().setBody(syntheticPolicy.toString())
                         else -> MockResponse().setResponseCode(404)
                     }
                     val payload = JSONObject(request.body.readUtf8())
                     writes.add(path to payload)
                     return when (path) {
+                        "/processing/auto-approval" -> {
+                            syntheticPolicy.put("selected_kinds", payload.getJSONArray("selected_kinds"))
+                                .put("revision", 8).put("enabled", payload.getBoolean("enabled"))
+                            MockResponse().setBody(syntheticPolicy.toString())
+                        }
                         "/sync/operations" -> {
                             val fields = payload.getJSONObject("fields")
                             remote = JSONObject(remote.toString()).apply {
@@ -285,6 +323,109 @@ class ForceConfirmationTest {
             draft.assertTextEquals("Unsent synthetic draft")
             assertEquals(camera, app.store.metadata("camera"))
         } finally { app.syncMutex.unlock() }
+    }
+
+    @Test(timeout = 90000)
+    fun sharePreviewCancelSaveKeepsTypedDraftAndExistingVoidViewport() {
+        val draft = compose.onNodeWithContentDescription("What's on your mind?")
+        draft.performTextReplacement("Keep my unsent draft")
+        val camera = app.store.metadata("camera")
+        val intent = Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT, "Synthetic shared thought")
+        fun button(activity: ShareCaptureActivity, text: String): android.widget.Button {
+            fun nodes(view: android.view.View): List<android.view.View> = listOf(view) +
+                if (view is android.view.ViewGroup) (0 until view.childCount).flatMap {
+                    nodes(view.getChildAt(it)) } else emptyList()
+            return nodes(activity.window.decorView).filterIsInstance<android.widget.Button>().single { it.text == text }
+        }
+        runBlocking { app.syncMutex.lock() }
+        try {
+            val cancel = Robolectric.buildActivity(ShareCaptureActivity::class.java, intent).setup()
+            button(cancel.get(), "Cancel").performClick()
+            cancel.pause().stop().destroy()
+            draft.assertTextEquals("Keep my unsent draft")
+            assertEquals(1, app.store.list().size)
+            val capture = Robolectric.buildActivity(ShareCaptureActivity::class.java, intent).setup()
+            button(capture.get(), "Save thought").performClick()
+            capture.pause().stop().destroy()
+            assertEquals(2, app.store.list().size)
+            draft.assertTextEquals("Keep my unsent draft")
+            assertEquals(camera, app.store.metadata("camera"))
+            assertNull(shadowOf(app).nextStartedActivity)
+        } finally { app.syncMutex.unlock() }
+    }
+
+    @Test(timeout = 90000)
+    fun selectedKindPreferencesRequireExplicitApplyAndSendExactReviewedSelection() {
+        compose.onNodeWithContentDescription("More").performTouchInput { click() }
+        compose.onNodeWithText("Action preferences").performTouchInput { click() }
+        compose.waitUntil(10000) { compose.onAllNodesWithText("Calendar events").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("Automatically approve Calendar events")
+            .performScrollTo().assertIsDisplayed().performTouchInput { click() }
+        assertFalse(writes.any { it.first == "/processing/auto-approval" })
+        compose.onNodeWithText("Review selected kinds").performTouchInput { click() }
+        assertFalse(writes.any { it.first == "/processing/auto-approval" })
+        compose.onNodeWithText("Apply to future captures").performTouchInput { click() }
+        compose.waitUntil(10000) { writes.any { it.first == "/processing/auto-approval" } }
+        val decision = writes.single { it.first == "/processing/auto-approval" }.second
+        assertEquals(7, decision.getInt("revision"))
+        assertEquals(listOf("family_task"), (0 until decision.getJSONArray("selected_kinds").length())
+            .map { decision.getJSONArray("selected_kinds").getString(it) })
+        compose.waitUntil(10000) { app.store.metadata("auto_approval")?.let(::JSONObject)?.optInt("revision") == 8 }
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
+    }
+
+    @Test(timeout = 90000)
+    fun multipleMissingDetailsRemainIndependentlyEditableAlongsideSuccessfulActions() {
+        compose.runOnUiThread {
+            multiReceipts = true
+            multipleQuestions = true
+            app.store.saveProposals(proposals())
+        }
+        compose.onNodeWithContentDescription(ThoughtActionMark.Error.label, useUnmergedTree = true)
+            .performTouchInput { click() }
+        waitForReview()
+        compose.onNodeWithText("Missing synthetic detail 0").assertExists()
+        compose.onNodeWithText("Missing synthetic detail 1").assertExists()
+        compose.onAllNodesWithText("Add details for this action")[1]
+            .performScrollTo().performTouchInput { click() }
+        compose.onNodeWithText("Missing synthetic detail 1").assertIsDisplayed()
+        compose.onNodeWithText("Save and review").assertExists()
+        assertNoForceOrApproval()
+        compose.onNodeWithText("Cancel").performTouchInput { click() }
+    }
+
+    @Test(timeout = 90000)
+    fun multiActionReceiptsShowPartialDeliveryAndBoundDuplicateDecision() {
+        compose.runOnUiThread {
+            multiReceipts = true
+            app.store.saveProposals(proposals())
+        }
+        compose.onNodeWithContentDescription(ThoughtActionMark.Error.label, useUnmergedTree = true)
+            .performTouchInput { click() }
+        waitForReview()
+        compose.onNodeWithText("Destination reference: created-task").assertExists()
+        compose.onNodeWithText("Created in the family task board; household work is not marked complete").assertExists()
+        compose.onNodeWithText("Held for duplicate review; other actions can proceed").assertExists()
+        compose.onNodeWithText("Possible duplicate: milk - active").assertExists()
+        compose.onNodeWithText("Keep existing; do not create").performScrollTo().assertIsEnabled()
+        System.getenv("MINDVOID_MULTI_PREVIEW")?.let { path ->
+            compose.runOnUiThread {
+                val decor = ShadowDialog.getLatestDialog().window!!.decorView
+                val image = android.graphics.Bitmap.createBitmap(decor.width, decor.height,
+                    android.graphics.Bitmap.Config.ARGB_8888)
+                decor.draw(android.graphics.Canvas(image))
+                File(path).outputStream().use { image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            }
+        }
+        assertNoForceOrApproval()
+        compose.onNodeWithText("Keep existing; do not create").performTouchInput { click() }
+        compose.waitUntil(10000) { writes.any { it.second.optString("duplicate_decision") == "keep_existing" } }
+        val action = writes.single { it.second.optString("duplicate_decision") == "keep_existing" }
+        assertEquals("/processing/proposals/held-action/dismiss", action.first)
+        assertEquals("e".repeat(64), action.second.getString("duplicate_hash"))
+        waitForReview()
+        compose.onNodeWithText("Back to the Void").performTouchInput { click() }
     }
 
     @Test(timeout = 90000)

@@ -107,9 +107,17 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
 
     @Synchronized
     fun save(id: String?, title: String, content: String, action: Boolean, expected: InboxItem? = null,
-             position: ThoughtPosition? = null, voiceSession: String? = null): String {
+             position: ThoughtPosition? = null, voiceSession: String? = null, shareSession: String? = null): String {
         require(content.isNotBlank() && content.length <= 10000 && title.length <= 200)
         return transaction { db ->
+            if (shareSession != null) {
+                require(id == null && voiceSession == null && UUID.fromString(shareSession).toString() == shareSession)
+                val receipt = metadata("share_session:$shareSession")?.let(::JSONObject)
+                    ?: error("Shared preview expired; reopen Share.")
+                check(receipt.getString("hash") == shareHash(title, content)) { "Shared text changed; reopen Share." }
+                if (receipt.getString("status") == "saved") return@transaction receipt.getString("thought_id")
+                check(receipt.getString("status") == "preview") { "This share was canceled; nothing was saved." }
+            }
             if (voiceSession != null) {
                 require(id == null && UUID.fromString(voiceSession).toString() == voiceSession)
                 metadata("voice_result:$voiceSession")?.let { return@transaction it }
@@ -161,7 +169,41 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
                 putMetadata(db, "voice_session", JSONObject().put("id", voiceSession)
                     .put("status", "saved").put("changed_at", System.currentTimeMillis()).toString())
             }
+            if (shareSession != null) {
+                val receipt = JSONObject(metadata("share_session:$shareSession")!!)
+                receipt.put("status", "saved").put("thought_id", localId)
+                putMetadata(db, "share_session:$shareSession", receipt.toString())
+            }
             localId
+        }
+    }
+
+    private fun shareHash(title: String, content: String): String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(
+            JSONObject().put("title", title).put("content", content).toString().toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    @Synchronized
+    fun beginShareSession(title: String, content: String): String = transaction { db ->
+        require(content.isNotBlank() && content.length <= 10000 && title.length <= 200)
+        val hash = shareHash(title, content)
+        val previousId = metadata("share_hash:$hash")
+        val previous = previousId?.let { metadata("share_session:$it") }?.let(::JSONObject)
+        val now = System.currentTimeMillis()
+        if (previous != null && previous.getString("status") != "canceled" &&
+            now - previous.getLong("created_at") in 0..300000) return@transaction checkNotNull(previousId)
+        UUID.randomUUID().toString().also { identifier ->
+            putMetadata(db, "share_hash:$hash", identifier)
+            putMetadata(db, "share_session:$identifier", JSONObject().put("hash", hash)
+                .put("status", "preview").put("created_at", now).toString())
+        }
+    }
+
+    @Synchronized
+    fun cancelShareSession(identifier: String) = transaction { db ->
+        val receipt = metadata("share_session:$identifier")?.let(::JSONObject)
+        if (receipt?.getString("status") == "preview") {
+            putMetadata(db, "share_session:$identifier", receipt.put("status", "canceled").toString())
         }
     }
 
@@ -502,7 +544,7 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
             check(record.getString("id").isNotBlank() && record.getLong("thought_id") > 0 &&
                 record.getString("source_revision").matches(Regex("[0-9a-f]{64}"))) { "Invalid proposal identity" }
             check(record.getString("status") in setOf("queued", "classifying", "proposed", "approved",
-                "preparing", "sending", "done", "failed", "uncertain", "stale", "none", "needs_details", "dismissed")) {
+                "preparing", "sending", "done", "held", "kept", "failed", "uncertain", "stale", "none", "needs_details", "dismissed")) {
                 "Invalid proposal status"
             }
             response.optJSONArray("thought_states")?.let { states ->
@@ -514,7 +556,7 @@ class Store(context: Context, name: String = "inbox.db") : SQLiteOpenHelper(cont
                         state.getString("source_revision").matches(Regex("[0-9a-f]{64}"))) { "Invalid thought action identity" }
                     check(state.getString("status") in setOf("unconsidered", "queued", "classifying", "proposed",
                         "approved", "preparing", "sending", "done", "none", "needs_details", "dismissed",
-                        "failed", "uncertain")) { "Invalid thought action state" }
+                        "failed", "uncertain", "held", "kept", "stale")) { "Invalid thought action state" }
                     check(!state.getBoolean("completed") || state.getString("status") == "done") {
                         "Unfinished thought cannot be completed"
                     }

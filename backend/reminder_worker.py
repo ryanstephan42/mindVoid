@@ -17,6 +17,7 @@ from action_proposals import configuration
 from main import (ScheduledNoticeModel, ProcessingJobModel, begin_sync,
                   current_processing_thought, utc_now, processing_enabled, SessionLocal, report_worker_health,
                   automatic_configuration_current)
+from main import processing_job
 
 
 class NoticeProcessor:
@@ -37,7 +38,7 @@ class NoticeProcessor:
             if notice is None:
                 db.commit()
                 return False
-            job = db.get(ProcessingJobModel, notice.id)
+            job = processing_job(db, notice.id)
             if job is None or current_processing_thought(job, db) is None:
                 notice.status = "uncertain" if notice.session_hash else "stale"
                 notice.error = "Thought changed; no additional notification will be sent"
@@ -71,7 +72,7 @@ class NoticeProcessor:
         with self.sessions() as db:
             begin_sync(db)
             notice = db.get(ScheduledNoticeModel, notice_id)
-            job = db.get(ProcessingJobModel, notice_id)
+            job = processing_job(db, notice_id)
             if notice is None or notice.status != "sending":
                 db.commit()
                 return True

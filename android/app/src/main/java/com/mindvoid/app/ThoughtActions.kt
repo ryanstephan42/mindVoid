@@ -14,6 +14,7 @@ enum class ThoughtActionMark(val label: String) {
     Processing("Action is processing"),
     NeedsDetails("Action needs more details"),
     Error("Action needs attention"),
+    Receipts("View action receipts"),
     Completed("Remove completed thought")
 }
 
@@ -38,9 +39,19 @@ fun thoughtActionMark(state: JSONObject?, record: JSONObject?): ThoughtActionMar
         "proposed" -> if (record?.optJSONObject("action") != null) ThoughtActionMark.Recommended else ThoughtActionMark.Error
         "queued", "classifying", "approved", "preparing", "sending", "done" -> ThoughtActionMark.Processing
         "needs_details" -> ThoughtActionMark.NeedsDetails
-        "failed", "uncertain" -> ThoughtActionMark.Error
-        else -> null
+        "failed", "uncertain", "held" -> ThoughtActionMark.Error
+        else -> if (state.optInt("receipt_count") > 0) ThoughtActionMark.Receipts else null
     }
+
+}
+
+fun receiptBelongsToThought(record: JSONObject, item: InboxItem?): Boolean {
+    if (item == null) return false
+    if (proposalMatchesLocal(record, item)) return true
+    val source = record.optJSONObject("historical_source") ?: return false
+    val base = item.base ?: return false
+    return record.optLong("thought_id") == item.serverId &&
+        java.time.Instant.parse(source.getString("created_at")) == java.time.Instant.parse(base.getString("created_at"))
 }
 
 @Composable
@@ -72,7 +83,7 @@ fun ThoughtActionGlyph(mark: ThoughtActionMark, modifier: Modifier, tint: Color?
                 lineTo(12f * unit, 22f * unit); lineTo(9.5f * unit, 14.5f * unit)
                 lineTo(2f * unit, 12f * unit); lineTo(9.5f * unit, 9.5f * unit); close()
             }, color)
-            ThoughtActionMark.Processing -> {
+            ThoughtActionMark.Processing, ThoughtActionMark.Receipts -> {
                 drawCircle(color, 8f * unit, point(12f, 12f), style = Stroke(stroke))
                 drawLine(color, point(12f, 7f), point(12f, 12f), stroke)
                 drawLine(color, point(12f, 12f), point(16f, 14f), stroke)

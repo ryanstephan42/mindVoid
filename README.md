@@ -14,6 +14,30 @@ approve the replacement. Missing calendar times or expense details produce a
 clarification, not fabricated fields or a forced generic task. Relative dates use
 the immutable capture timestamp in America/New_York, including on retries.
 
+Version 0.5.0 interprets a capture as zero to eight independent actions. Reflections,
+vague wishes and half-thoughts stay ordinary thoughts, not clarification chores.
+Each action has a stable ID, exact source/destination approval, status, audit and
+receipt. A missing detail, denial, duplicate hold or failed delivery affects only
+its action; successful siblings are never replayed by another action's retry.
+Editing the whole thought requires new manual review and retains earlier outcomes.
+Receipts remain on the thought's indicator/review, including historical versions;
+created tasks are not marked household-complete, and scheduled reminders are not
+reported as delivered. Cleanup requires confirmed delivery/creation of every
+current action and no uncertain historical delivery for the capture.
+
+Duplicate checks are conservative candidates, not a comprehensive semantic search.
+They compare local pending/delivered/uncertain action history and approved provider
+reads: exact task title/date/type (including completed tasks), active grocery names,
+expense date/amount/category/description, latest 100 repository issues, and
+matching-title overlapping calendar events. Reminders use local history only.
+Checks are bounded; invalid/failed provider reads visibly hold the affected action.
+Possible duplicates override automatic approval. Review the bound candidate
+evidence and explicitly **Create anyway**, **Keep existing; do not create**, or
+**Deny held action**. Create-anyway is unavailable on a failed check; refresh it
+first. Changed evidence invalidates an override. No decision merges/deletes
+external records, and absence from a search never permits replaying an uncertain
+write. SQLite serializes the final duplicate/revision checks with dispatch.
+
 Confirmed creation/delivery adds a per-thought trash icon; the top-left trash
 selects all currently completed thoughts for confirmation. Scheduling a reminder
 does not complete it: actual notice delivery is required. Cleanup is one durable
@@ -24,7 +48,10 @@ only thoughts and their incident links are removed. The backend adds
 `processing_interpretations` without changing existing tables or resetting data.
 
 Automatic approval is an authenticated server policy, default OFF. Its explicit
-opt-in covers all configured action kinds, never agent-plan kickoff. A capture
+opt-in selects configured action kinds, never agent-plan kickoff. Existing policies
+retain their previously configured scope until explicitly changed; a saved
+selection never silently gains a newly configured kind. The setting names the
+destinations and requires epoch/configuration review for each change. A capture
 must carry the active policy revision at creation to enroll; existing pending,
 offline, edited or reconsidered thoughts are not swept into the policy. Legacy
 clients without that stamp remain manual. Policy revisions reject stale setting
@@ -34,6 +61,9 @@ already approved/scheduled actions can still deliver. Destination changes block
 automatic delivery and require review. Approval/denial/revocation audit and prior
 considerations are SQLite tables included in consistent database backups. This
 upgrade adds tables without resetting existing thought, receipt or action data.
+Version 0.5.0 adds `processing_actions`, `processing_sources`, `duplicate_reviews`,
+`duplicate_decision_audit` and `auto_approval_selections`; existing single-action
+jobs, grants, receipts and audit remain readable without rewriting legacy tables.
 
 **mindVoid** is a digital "thought dump" tool designed for capturing, connecting, and exploring ideas in an unstructured space. It provides a visual "void" where thoughts, notes, and reminders can float, allowing users to organize them naturally over time.
 

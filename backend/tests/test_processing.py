@@ -39,6 +39,9 @@ class Board:
 @pytest.fixture
 def flow(auth_client, monkeypatch):
     monkeypatch.setenv("MINDVOID_PROCESSING_ENABLED", "1")
+    # Legacy single-action contract cases isolate dispatch; duplicate behavior has
+    # dedicated real-gate tests below with synthetic provider responses.
+    monkeypatch.setattr("processing_worker.assess", lambda *_args, **_kwargs: False)
     token = auth_client.post("/auth/login", json={"password": "correct horse battery staple"}).json()["token"]
     auth_client.headers["Authorization"] = "Bearer " + token
     dependency = auth_client.app.dependency_overrides[get_db]()
@@ -183,7 +186,8 @@ def test_spatial_move_preserves_proposal_but_content_edit_invalidates_it(flow):
     assert client.put(f"/thoughts/{thought['id']}", json={"x_pos": 123, "y_pos": 45}).status_code == 200
     assert proposals(client)[0]["source_revision"] == proposal["source_revision"]
     assert client.put(f"/thoughts/{thought['id']}", json={"title": "Different purpose"}).status_code == 200
-    assert all(item["id"] != proposal["id"] for item in proposals(client))
+    historical = next(item for item in proposals(client) if item["id"] == proposal["id"])
+    assert historical["source"] is None and historical["status"] == "stale"
 
 
 def test_non_actionable_and_existing_backlog_never_create_tasks(flow, monkeypatch):
@@ -432,7 +436,8 @@ def auto_flow(flow, tmp_path, monkeypatch):
 def policy(client, enabled):
     current = client.get("/processing/auto-approval").json()
     response = client.post("/processing/auto-approval", json={
-        "enabled": enabled, "revision": current["revision"], "configuration_hash": current["configuration_hash"]})
+        "enabled": enabled, "revision": current["revision"], "configuration_hash": current["configuration_hash"],
+        "selected_kinds": current["configured_kinds"]})
     assert response.status_code == 200
     return response.json()
 
@@ -1028,3 +1033,253 @@ def test_http_adapters_send_only_approved_payloads_and_verify_without_writes(tmp
     with pytest.raises(IntegrationUnavailable):
         router.verify_delivery(bound[2], "expense-record")
     assert all(request.method == "GET" or request.url.path.endswith("/api/users/login") for request in requests)
+
+
+def enable_real_duplicate_gate(monkeypatch, actions):
+    from duplicate_checks import assess
+    monkeypatch.setattr("processing_worker.assess", assess)
+    monkeypatch.setattr(actions, "duplicate_candidates", lambda *_: ([], ["Synthetic provider exact lookup"]))
+
+
+def test_multi_action_partial_success_retry_and_historical_receipts_never_replay(auto_flow, monkeypatch):
+    from main import ProcessingActionModel
+    client, sessions, actions, processor, _, _ = auto_flow
+    enable_real_duplicate_gate(monkeypatch, actions)
+    processor.classifier = lambda *_, **__: {"actions": [
+        dict(TASK, title="First distinct task", due_at=None),
+        dict(TASK, title="Second distinct task", due_at=None)]}
+    thought = create(client)
+    assert processor.run_once()
+    records = proposals(client)
+    assert len(records) == 2 and len({record["id"] for record in records}) == 2
+    for record in records:
+        assert client.post(f"/processing/proposals/{record['id']}/approve", json=decision(record)).status_code == 200
+    original_send = actions.send
+    def send(proposal, *args):
+        if proposal["title"].startswith("Second"):
+            raise DeliveryUncertain("Synthetic lost result")
+        return original_send(proposal, *args)
+    monkeypatch.setattr(actions, "send", send)
+    assert processor.run_once() and processor.run_once()
+    records = proposals(client)
+    assert {record["status"] for record in records} == {"done", "uncertain"}
+    assert not client.get("/processing/proposals").json()["thought_states"][0]["completed"]
+    failed = next(record for record in records if record["status"] == "uncertain")
+    assert client.post(f"/processing/proposals/{failed['id']}/retry", json=decision(failed)).status_code == 409
+    assert not processor.run_once()
+    assert actions.calls == ["family_task"]
+    client.put(f"/thoughts/{thought['id']}", json={"content": "Revised request with both distinct tasks"}).raise_for_status()
+    assert processor.run_once()
+    current = [record for record in proposals(client) if record["source"] is not None]
+    assert {record["status"] for record in current} == {"held"}
+    assert sum(record["status"] == "done" for record in proposals(client)) == 1
+    assert any(record["historical_source"] is not None and record["source"] is None for record in proposals(client))
+    with sessions() as db:
+        assert db.query(ProcessingActionModel).count() == 4
+    assert actions.calls == ["family_task"]
+
+
+def test_duplicate_held_only_affected_sibling_and_exact_manual_create_anyway(auto_flow, monkeypatch):
+    client, sessions, actions, processor, _, _ = auto_flow
+    enable_real_duplicate_gate(monkeypatch, actions)
+    enabled = policy(client, True)
+    processor.classifier = lambda *_, **__: {"actions": [
+        dict(TASK, title="Same item", due_at=None), dict(TASK, title="Same item", due_at=None),
+        dict(TASK, title="Unrelated task", due_at=None)]}
+    enrolled_capture(client, enabled["revision"])
+    processor.run_once()
+    records = proposals(client)
+    held = next(record for record in records if record["status"] == "held")
+    assert sum(record["status"] == "approved" for record in records) == 2
+    assert held["duplicate"]["evidence"]["candidates"]
+    assert client.post(f"/processing/proposals/{held['id']}/approve", json=decision(held)).status_code == 409
+    override = dict(decision(held), duplicate_hash=held["duplicate"]["hash"], duplicate_decision="create_anyway")
+    assert client.post(f"/processing/proposals/{held['id']}/approve",
+                       json=dict(override, duplicate_hash="0" * 64)).status_code == 409
+    while processor.run_once():
+        pass
+    assert len(actions.calls) == 2
+    # First sibling delivery changes the evidence: refresh before overriding.
+    from duplicate_checks import assess
+    from main import processing_job
+    with sessions() as db:
+        assess(db, processing_job(db, held["id"]), actions)
+        db.commit()
+    held = next(record for record in proposals(client) if record["id"] == held["id"])
+    override.update(duplicate_hash=held["duplicate"]["hash"])
+    assert client.post(f"/processing/proposals/{held['id']}/approve", json=override).status_code == 200
+    assert client.post(f"/processing/proposals/{held['id']}/approve", json=override).status_code == 200
+    assert processor.run_once()
+    assert client.post(f"/processing/proposals/{held['id']}/approve", json=override).status_code == 200
+    assert next(record for record in proposals(client) if record["id"] == held["id"])["status"] == "done"
+    assert len(actions.calls) == 3
+    assert client.get("/processing/proposals").json()["thought_states"][0]["completed"]
+    from main import DuplicateDecisionAuditModel
+    with sessions() as db:
+        assert db.query(DuplicateDecisionAuditModel).count() == 1
+
+
+def test_duplicate_provider_failure_is_visible_and_cannot_override_as_clean(auto_flow, monkeypatch):
+    client, _, actions, processor, _, _ = auto_flow
+    enable_real_duplicate_gate(monkeypatch, actions)
+    monkeypatch.setattr(actions, "duplicate_candidates",
+                        lambda *_: (_ for _ in ()).throw(IntegrationUnavailable("Synthetic offline")))
+    enabled = policy(client, True)
+    processor.classifier = lambda *_, **__: {"actions": [dict(TASK, due_at=None)]}
+    enrolled_capture(client, enabled["revision"])
+    processor.run_once()
+    held = proposals(client)[0]
+    assert held["status"] == "held" and held["duplicate"]["evidence"]["error"]
+    override = dict(decision(held), duplicate_hash=held["duplicate"]["hash"], duplicate_decision="create_anyway")
+    assert client.post(f"/processing/proposals/{held['id']}/approve", json=override).status_code == 409
+    assert client.post(f"/processing/proposals/{held['id']}/dismiss",
+                       json=dict(override, duplicate_decision="deny")).json()["status"] == "dismissed"
+    assert not processor.run_once() and actions.calls == []
+
+
+def test_kind_selection_migrates_existing_scope_and_changes_future_grants_only(auto_flow):
+    client, _, actions, processor, path, config = auto_flow
+    original = policy(client, True)
+    assert set(original["selected_kinds"]) == set(original["configured_kinds"])
+    earlier = enrolled_capture(client, original["revision"])
+    processor.run_once()
+    current = client.post("/processing/auto-approval", json={
+        "enabled": True, "revision": original["revision"], "configuration_hash": original["configuration_hash"],
+        "selected_kinds": ["reminder"]}).json()
+    assert current["revision"] == original["revision"] + 1 and current["selected_kinds"] == ["reminder"]
+    later = enrolled_capture(client, current["revision"])
+    # Already granted sends are not cancelled by stopping future grants for that kind.
+    while processor.run_once():
+        pass
+    records = {record["thought_id"]: record for record in proposals(client)}
+    assert records[earlier]["status"] == "done" and records[later]["status"] == "proposed"
+    assert actions.calls == ["family_task"]
+    config["grocery_item"] = {"url": "http://127.0.0.1:5123", "username": "test"}
+    path.write_text(json.dumps(config))
+    changed = client.get("/processing/auto-approval").json()
+    assert changed["selected_kinds"] == ["reminder"] and not changed["effective"]
+    assert client.post("/processing/auto-approval", json={
+        "enabled": True, "revision": original["revision"], "configuration_hash": changed["configuration_hash"],
+        "selected_kinds": ["family_task"]}).status_code == 409
+
+
+def test_empty_multi_interpretation_is_pressure_free_ordinary_thought(auto_flow):
+    client, _, actions, processor, _, _ = auto_flow
+    processor.classifier = lambda *_, **__: {"actions": []}
+    create(client)
+    processor.run_once()
+    record = proposals(client)[0]
+    assert record["status"] == "none" and record["action"] is None
+    assert not processor.run_once() and actions.calls == []
+
+
+def test_child_presend_retry_and_notice_delivery_keep_sibling_receipts(auto_flow, monkeypatch):
+    from main import processing_job
+    client, sessions, actions, processor, _, _ = auto_flow
+    enable_real_duplicate_gate(monkeypatch, actions)
+    processor.classifier = lambda *_, **__: {"actions": [
+        dict(TASK, title="Separate successful task", due_at=None),
+        dict(TASK, title="Separate notice", kind="reminder",
+             due_at=(now() - timedelta(seconds=1)).isoformat() + "Z",
+             details={"timezone": "America/New_York"})]}
+    thought = create(client)
+    processor.run_once()
+    for record in proposals(client):
+        assert client.post(f"/processing/proposals/{record['id']}/approve", json=decision(record)).status_code == 200
+    original_prepare = actions.prepare
+    def prepare(proposal):
+        if proposal["kind"] == "reminder":
+            raise IntegrationUnavailable("Synthetic pre-send credential error")
+        return original_prepare(proposal)
+    monkeypatch.setattr(actions, "prepare", prepare)
+    assert processor.run_once() and processor.run_once()
+    records = proposals(client)
+    child = next(record for record in records if record["action"]["kind"] == "reminder")
+    assert child["status"] == "approved" and child["error"]
+    assert actions.calls == ["family_task"]
+    with sessions() as db:
+        retry = processing_job(db, child["id"])
+        retry.status = "failed"
+        db.commit()
+    assert client.post(f"/processing/proposals/{child['id']}/retry",
+                       json={key: child[key] for key in ("source_revision", "proposal_hash")}).status_code == 200
+    monkeypatch.setattr(actions, "prepare", original_prepare)
+    assert processor.run_once()
+    scheduled = next(record for record in proposals(client) if record["id"] == child["id"])
+    assert scheduled["notice_status"] == "queued" and not scheduled["completed"]
+    cleanup = cleanup_request(client, [thought["id"]])
+    assert client.post("/processing/completed/cleanup", json=cleanup).status_code == 409
+    assert NoticeProcessor(sessions, actions).run_once()
+    assert actions.calls == ["family_task", "reminder"]
+    assert client.get("/processing/proposals").json()["thought_states"][0]["completed"]
+    assert client.post("/processing/completed/cleanup", json=cleanup).status_code == 200
+
+
+def test_held_child_refresh_and_keep_existing_are_exact_audited_terminal_decisions(auto_flow, monkeypatch):
+    from main import DuplicateDecisionAuditModel
+    client, sessions, actions, processor, _, _ = auto_flow
+    enable_real_duplicate_gate(monkeypatch, actions)
+    processor.classifier = lambda *_, **__: {"actions": [dict(TASK, due_at=None)]}
+    monkeypatch.setattr(actions, "duplicate_candidates",
+        lambda *_: ([{"provider_id": "existing-task", "title": TASK["title"], "state": "TODO"}], ["Synthetic scoped read"]))
+    thought = create(client)
+    processor.run_once()
+    held = proposals(client)[0]
+    keep = dict(decision(held), duplicate_hash=held["duplicate"]["hash"], duplicate_decision="keep_existing")
+    assert client.post(f"/processing/proposals/{held['id']}/dismiss", json=keep).json()["status"] == "kept"
+    assert client.post(f"/processing/proposals/{held['id']}/dismiss", json=keep).json()["status"] == "kept"
+    with sessions() as db:
+        audit = db.query(DuplicateDecisionAuditModel).one()
+        assert audit.decision == "keep_existing" and audit.evidence_hash == keep["duplicate_hash"]
+    assert not processor.run_once() and actions.calls == []
+    client.put(f"/thoughts/{thought['id']}", json={"content": "Edited request"}).raise_for_status()
+    assert client.post(f"/processing/proposals/{held['id']}/approve", json=keep).status_code == 409
+    processor.run_once()
+    current = next(record for record in proposals(client) if record["source"] is not None)
+    monkeypatch.setattr(actions, "duplicate_candidates", lambda *_: ([], ["Synthetic scoped read"]))
+    monkeypatch.setattr("action_integrations.ActionRouter", lambda _: actions)
+    refreshed = client.post(f"/processing/proposals/{current['id']}/duplicate-refresh",
+                            json=decision(current))
+    assert refreshed.status_code == 200 and refreshed.json()["status"] == "proposed"
+    assert not processor.run_once() and actions.calls == []
+
+
+def test_two_pending_captures_cannot_both_autoapprove_same_action(auto_flow, monkeypatch):
+    client, _, actions, processor, _, _ = auto_flow
+    enable_real_duplicate_gate(monkeypatch, actions)
+    enabled = policy(client, True)
+    processor.classifier = lambda *_, **__: {"actions": [dict(TASK, due_at=None)]}
+    enrolled_capture(client, enabled["revision"])
+    enrolled_capture(client, enabled["revision"])
+    processor.run_once()
+    processor.run_once()
+    assert sorted(record["status"] for record in proposals(client)) == ["approved", "held"]
+    processor.run_once()
+    assert actions.calls == ["family_task"] and not processor.run_once()
+
+
+def test_additive_schema_preserves_old_jobs_policy_and_legacy_kind_scope(auto_flow, tmp_path):
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+    from main import (Base, ProcessingJobModel, AutoApprovalPolicyModel,
+                      AutoApprovalSelectionModel, auto_approval_status)
+    client, _, _, _, _, config = auto_flow
+    engine = create_engine("sqlite:///" + str(tmp_path / "legacy.sqlite3"))
+    Base.metadata.create_all(engine, tables=[ProcessingJobModel.__table__, AutoApprovalPolicyModel.__table__])
+    with Session(engine) as db:
+        db.add(ProcessingJobModel(id=str(uuid.uuid4()), thought_id=1, source_revision="a" * 64,
+                                  status="done", proposal=json.dumps(TASK), proposal_hash="b" * 64,
+                                  external_id="old-external-record"))
+        db.add(AutoApprovalPolicyModel(id=1, enabled=True, revision=3, configuration_hash="c" * 64))
+        db.commit()
+        before = db.execute(text("SELECT * FROM processing_jobs")).all()
+        policy_before = db.execute(text("SELECT * FROM auto_approval_policy")).all()
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        assert db.execute(text("SELECT * FROM processing_jobs")).all() == before
+        assert db.execute(text("SELECT * FROM auto_approval_policy")).all() == policy_before
+        assert db.get(AutoApprovalSelectionModel, 1) is None
+        state = auto_approval_status(db)
+        assert state["revision"] == 3 and state["enabled"]
+        assert set(state["selected_kinds"]) == set(config) - {"timezone"}
+    engine.dispose()

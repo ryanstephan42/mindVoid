@@ -425,6 +425,11 @@ private fun VoidHome(app: MindVoidApp, active: Boolean) {
             text = {
                 Column {
                     if (selection.size == 1) Text(selection.single().first.local.getString("content"), maxLines = 4)
+                    if (selection.size == 1) TextButton(onClick = {
+                        reviewThought = selection.single().first
+                        completedRemoval = null
+                        proposals = true
+                    }) { Text("View action receipts") }
                     Text("Only these completed thoughts and their links will be removed. External tasks, events, " +
                         "expenses and delivered reminders are unchanged. Removal is queued offline; the server " +
                         "checks the entire selection before removing anything.", Modifier.padding(top = 12.dp))
@@ -471,11 +476,11 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
     val current = app.store.list().find { it.id == thought?.id }
     val records = (if (array == null) emptyList() else (0 until array.length()).map { array.getJSONObject(it) }).filter {
         if (thought != null) current?.base?.optString("created_at") == thought.base?.optString("created_at") &&
-            proposalMatchesLocal(it, current)
+            receiptBelongsToThought(it, current)
         else it.optString("status") in setOf("failed", "uncertain") ||
             it.optString("notice_status") in setOf("failed", "uncertain")
     }
-    val proposed = records.singleOrNull { it.optString("status") == "proposed" }
+    val proposed = records.singleOrNull { it.optString("status") == "proposed" && !it.isNull("source") }
         ?.takeIf { it.optJSONObject("action") != null && proposalMatchesLocal(it, current) }
     val clarification = records.singleOrNull { it.optString("status") == "needs_details" }
     val question = clarification?.optJSONObject("proposal")?.getString("reason")
@@ -484,7 +489,8 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
     var recoveryId by remember { mutableStateOf<String?>(null) }
     var recoveryReference by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    fun refresh(decision: JSONObject? = null, operation: String = "dismiss", reference: String? = null) {
+    fun refresh(decision: JSONObject? = null, operation: String = "dismiss", reference: String? = null,
+                duplicateDecision: String? = null) {
         scope.launch {
             busy = true
             error = null
@@ -515,6 +521,10 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                                 }
                             }
                             reference?.let { payload.put("reference", it) }
+                            duplicateDecision?.let {
+                                payload.put("duplicate_decision", it)
+                                    .put("duplicate_hash", decision.getJSONObject("duplicate").getString("hash"))
+                            }
                             api.request("/processing/proposals/${decision.getString("id")}/$operation", payload)
                         }
                         app.store.saveProposals(api.request("/processing/proposals"))
@@ -537,7 +547,7 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                     Text("Update the complete thought with your answer. It will be reconsidered for manual approval; nothing is created now.")
                 }
                 Text(if (thought == null) "Failures and uncertain deliveries need verification; no blind retry creates another action."
-                    else if (question != null) "No action has been approved or delivered."
+                    else if (question != null) "Missing details affect only their action; other actions keep their own outcomes."
                     else "Approve or deny this action, or return to the Void and decide later.")
                 app.store.metadata("proposal_refresh_error")?.takeIf { it.isNotBlank() }?.let {
                     Text(it, color = Color(0xFFFCA5A5))
@@ -589,10 +599,24 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                     record.optJSONObject("source")?.let {
                         Text("From: ${it.getString("content")}", maxLines = 4, modifier = Modifier.padding(top = 8.dp))
                     }
-                    if (record.isNull("source")) Text("Result from an earlier or deleted thought, not a current suggestion.")
-                    if (status != "needs_details") record.optJSONObject("proposal")?.optString("reason")?.let { Text(it) }
+                    if (record.isNull("source")) Text("Historical receipt from an earlier version; not a current suggestion.")
+                    record.optJSONObject("proposal")?.optString("reason")?.let { reason ->
+                        if (status != "needs_details" || question == null) Text(reason)
+                        if (status == "needs_details" && (question == null || proposed != null) &&
+                            current != null && proposalMatchesLocal(record, current)) {
+                            TextButton(enabled = !busy, onClick = { onEdit(current, reason) }) {
+                                Text("Add details for this action")
+                            }
+                        }
+                    }
                     action?.optJSONObject("destination")?.optString("label")?.let { Text("Destination: $it") }
                     if (!record.isNull("external_id")) Text("Destination reference: ${record.getString("external_id")}")
+                    if (!record.isNull("notice_external_id") && record.has("notice_external_id"))
+                        Text("Delivered notice reference: ${record.getString("notice_external_id")}")
+                    record.optString("receipt_link").takeIf { it.startsWith("https://github.com/") }?.let { link ->
+                        val uri = androidx.compose.ui.platform.LocalUriHandler.current
+                        TextButton(onClick = { uri.openUri(link) }) { Text("Open created issue") }
+                    }
                     if (record.optString("approval_mode") == "automatic") Text("Approved by your opt-in automatic policy")
                     Text(when (status) {
                         "queued" -> "Queued for consideration"
@@ -601,6 +625,9 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                         "needs_details" -> "Add the missing details to this thought; no action is approved"
                         "dismissed" -> "Denied; no action will be created"
                         "proposed" -> "Awaiting your approval"
+                        "held" -> "Held for duplicate review; other actions can proceed"
+                        "kept" -> "Kept existing candidate; no new action created"
+                        "stale" -> "Superseded; this version will not create a new action"
                         "approved", "preparing", "sending" -> "Approved; delivery pending"
                         "done" -> when (kind) {
                             "grocery_item" -> "Added to the shared Grocery List"
@@ -608,7 +635,7 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                             "budget_entry" -> "Expense recorded"
                             "github_issue" -> "GitHub issue created. Agent kickoff is a separate approval in Issue plans."
                             "reminder" -> "Reminder: ${record.optString("notice_status", "scheduled")}"
-                            else -> "Created in the family task board"
+                            else -> "Created in the family task board; household work is not marked complete"
                         }
                         "uncertain" -> "Delivery uncertain. Verify the destination; no blind retry will occur."
                         "failed" -> "Processing needs server attention"
@@ -616,6 +643,37 @@ private fun ProposalReview(app: MindVoidApp, thought: InboxItem?, onEdit: (Inbox
                     })
                     if (!record.isNull("error")) Text(record.getString("error"), color = Color(0xFFFCA5A5))
                     if (!record.isNull("notice_error")) Text(record.getString("notice_error"), color = Color(0xFFFCA5A5))
+                    record.optJSONObject("duplicate")?.getJSONObject("evidence")?.let { evidence ->
+                        val coverage = evidence.getJSONArray("coverage")
+                        for (index in 0 until coverage.length()) Text("Checked: ${coverage.getString(index)}")
+                        if (!evidence.isNull("error")) Text(evidence.getString("error"), color = Color(0xFFFCA5A5))
+                        val candidates = evidence.getJSONArray("candidates")
+                        for (index in 0 until candidates.length()) {
+                            val candidate = candidates.getJSONObject(index)
+                            Text("Possible duplicate: ${candidate.optString("title")} - ${candidate.optString("state")}")
+                            if (!candidate.isNull("provider_id")) Text("Existing reference: ${candidate.getString("provider_id")}")
+                        }
+                        if (status == "held" && proposalMatchesLocal(record, current)) {
+                            if (evidence.isNull("error")) TextButton(enabled = !busy, onClick = {
+                                refresh(record, "approve", duplicateDecision = "create_anyway")
+                            }) { Text("Create anyway") }
+                            if (candidates.length() > 0) TextButton(enabled = !busy, onClick = {
+                                refresh(record, "dismiss", duplicateDecision = "keep_existing")
+                            }) { Text("Keep existing; do not create") }
+                            TextButton(enabled = !busy, onClick = {
+                                refresh(record, "dismiss", duplicateDecision = "deny")
+                            }) { Text("Deny held action") }
+                            TextButton(enabled = !busy, onClick = {
+                                refresh(record, "duplicate-refresh")
+                            }) { Text("Refresh duplicate check") }
+                        }
+                    }
+                    if (status == "proposed" && record !== proposed && proposalMatchesLocal(record, current)) {
+                        Row {
+                            TextButton(enabled = !busy, onClick = { refresh(record, "approve") }) { Text("Approve this action") }
+                            TextButton(enabled = !busy, onClick = { refresh(record) }) { Text("Deny this action") }
+                        }
+                    }
                     if (status == "failed") TextButton(enabled = !busy,
                         onClick = { refresh(record, "retry") }) { Text("Retry processing") }
                     if (record.optString("notice_status") == "failed") TextButton(enabled = !busy,
@@ -663,6 +721,10 @@ private fun ActionPreferences(app: MindVoidApp, onDismiss: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var confirmEnable by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var selectedKinds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val kindLabels = mapOf("family_task" to "Tasks and named task lists", "grocery_item" to "Grocery items",
+        "calendar_event" to "Calendar events", "budget_entry" to "USD expenses",
+        "github_issue" to "GitHub issues", "reminder" to "Scheduled reminders")
     val scope = rememberCoroutineScope()
     fun refresh(enabled: Boolean? = null) {
         scope.launch {
@@ -680,12 +742,16 @@ private fun ActionPreferences(app: MindVoidApp, onDismiss: () -> Unit) {
                             val reviewed = policy ?: throw java.io.IOException("Refresh the policy first")
                             api.request("/processing/auto-approval", JSONObject()
                                 .put("enabled", enabled).put("revision", reviewed.getLong("revision"))
+                                .put("selected_kinds", org.json.JSONArray(selectedKinds.sorted()))
                                 .put("configuration_hash", reviewed.opt("configuration_hash") ?: JSONObject.NULL))
                         }
                     }
                 }
                 app.store.saveAutoApproval(result)
                 policy = result
+                val selection = result.optJSONArray("selected_kinds") ?: result.optJSONArray("configured_kinds")
+                selectedKinds = if (selection == null) emptySet()
+                    else (0 until selection.length()).map { selection.getString(it) }.toSet()
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 error = failure.message ?: "Automatic approval policy could not be changed"
@@ -705,8 +771,21 @@ private fun ActionPreferences(app: MindVoidApp, onDismiss: () -> Unit) {
                         onCheckedChange = { if (it) confirmEnable = true else refresh(false) })
                     Text("Automatically approve future actions", Modifier.padding(top = 13.dp))
                 }
-                Text("Default OFF. Enabling this inbox policy can create family todos, calendar events, " +
-                    "USD expenses, GitHub issues and Matrix notices without individual approval.")
+                Text("Choose kinds for future automatic approval. Unselected kinds stay manual; " +
+                    "possible duplicates always require a separate manual decision.")
+                policy?.optJSONArray("configured_kinds")?.let { kinds ->
+                    for (index in 0 until kinds.length()) {
+                        val kind = kinds.getString(index)
+                        Row {
+                            Checkbox(checked = kind in selectedKinds, enabled = !busy && !confirmEnable,
+                                modifier = Modifier.semantics { contentDescription = "Automatically approve ${kindLabels[kind] ?: kind}" },
+                                onCheckedChange = { checked ->
+                                    selectedKinds = if (checked) selectedKinds + kind else selectedKinds - kind
+                                })
+                            Text(kindLabels[kind] ?: kind, Modifier.padding(top = 13.dp))
+                        }
+                    }
+                }
                 Text("Only new captures made after enablement on updated clients are eligible. " +
                     "Existing pending thoughts, edits, reconsiderations and older clients remain manual. " +
                     "Agent kickoff is always a separate manual approval.")
@@ -719,14 +798,16 @@ private fun ActionPreferences(app: MindVoidApp, onDismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(enabled = !busy, onClick = { if (confirmEnable) refresh(true) else onDismiss() }) {
-                Text(if (confirmEnable) "Enable for future captures" else "Back to the Void")
+            TextButton(enabled = !busy && selectedKinds.isNotEmpty(),
+                onClick = { if (confirmEnable) refresh(true) else confirmEnable = true }) {
+                Text(if (confirmEnable) "Apply to future captures" else "Review selected kinds")
             }
         },
         dismissButton = {
             TextButton(enabled = !busy, onClick = { if (confirmEnable) confirmEnable = false else refresh() }) {
-                Text(if (confirmEnable) "Keep off" else "Refresh")
+                Text(if (confirmEnable) "Cancel changes" else "Refresh")
             }
+            if (!confirmEnable) TextButton(enabled = !busy, onClick = onDismiss) { Text("Back to the Void") }
         })
 }
 

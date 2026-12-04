@@ -57,6 +57,17 @@ without resetting the saved viewport or launching another full app screen. Widge
 and in-app taps share the same Activity/session safeguards, permissions and provider
 limitations. Automatic actions still follow your existing policy.
 
+**Android Share (0.5.0):** choose mindVoid when sharing one plain-text message or
+link. A lightweight preview requires **Save thought** or **Cancel**; opening it
+does not save or process anything. Files, images, empty/overlong text and oversized
+titles are rejected. Saving creates one ordinary offline thought through the same
+sync/current-policy pipeline without opening the full app, changing your typed
+draft or resetting your Void view. A persisted receipt prevents duplicate saves
+across double taps, recreation and repeated identical payloads within five minutes.
+An identical saved share in that window reports already saved; a canceled preview
+can be opened again explicitly. Later independent shares can create new thoughts.
+Links are stored as text, never fetched by the preview.
+
 Each thought has a small action indicator: a sparkle for a recommendation, a clock
 for processing/delivery, or an attention mark for missing details or a failure.
 Tap the indicator to review that thought's exact action, configured assignee and **Approve action** or
@@ -70,6 +81,17 @@ answer. Imperative intent suggests todos, appointment dates suggest calendars,
 and actual spending with dollar amounts suggests expenses, without blind keyword
 routing. Relative dates use the fixed capture reference in America/New_York.
 
+Version 0.5.0 shows independent actions and receipts on that same thought review.
+Each has its own approval, denial, delivery/uncertain state and provider reference;
+GitHub issues also have a safe created-issue link. Earlier versions' receipts
+remain available after edits. Task creation is not household task completion,
+and reminder scheduling is not delivery. A duplicate candidate or unavailable
+provider check holds only its action, even under automatic approval. Review the
+candidate/coverage and choose **Create anyway**, **Keep existing; do not create**,
+or **Deny held action**; failed checks must be refreshed before create-anyway.
+Unrelated siblings can proceed. Checks are limited and never justify replaying
+an uncertain delivery. Reflections/half-thoughts can simply have no actions.
+
 A small trash can appears only after successful creation/delivery. A scheduled
 reminder is not completed until its notice is delivered. The top-left trash can
 removes the confirmed selection of all currently completed thoughts. Both removal
@@ -81,8 +103,12 @@ are removed with their thoughts. This requires the 0.4.3 backend's additive
 interpretation table and thought-action/cleanup endpoints.
 
 **More > Action preferences** contains the server-enforced automatic-approval
-toggle, default **OFF**. Enabling explicitly allows all configured proposal kinds:
-family todos, calendar events, USD expenses, GitHub issues and Matrix notices.
+toggle and explicit kind checklist, default **OFF** on a new server. Select from
+configured tasks/named task lists, grocery items, calendar events, USD expenses,
+GitHub issues and Matrix notices, then review and apply to future captures.
+Existing enabled policies retain their existing scope; changing a selection
+requires explicit confirmation and a new policy epoch. New configuration does
+not silently extend an already saved selection. Duplicate holds always win.
 The warning names the configured destinations. Only new captures stamped with the
 current policy epoch are eligible; existing pending/offline captures, edits,
 reconsiderations and older clients remain manual. Agent kickoff is always manual.

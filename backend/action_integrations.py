@@ -64,6 +64,10 @@ class ActionRouter:
     def __init__(self, config):
         self.config = config
 
+    def duplicate_candidates(self, proposal, credential):
+        from duplicate_checks import provider_candidates
+        return provider_candidates(self, proposal, credential)
+
     def bind(self, proposal):
         try:
             return bind_destination(proposal, self.config)

@@ -12,14 +12,16 @@ from datetime import timedelta, timezone, datetime
 from pathlib import Path
 
 import httpx
-from copilot_classifier import ClassificationError, classify_thought, validate_proposal
+from copilot_classifier import ClassificationError, classify_thought, validate_interpretation
 from main import (
     ProcessingJobModel, ProcessingInterpretationModel, ScheduledNoticeModel, IssueWatchModel, WorkerHealthModel,
     SessionLocal, begin_sync, canonical_json,
     current_processing_thought, family_task_payload, processing_enabled, utc_now,
     report_worker_health,
     maybe_auto_approve, automatic_approval_current,
+    ProcessingActionModel, ProcessingSourceModel, AutoApprovalEnrollmentModel, processing_job,
 )
+from duplicate_checks import assess
 from action_proposals import configuration
 from action_integrations import ActionRouter, ApprovalChanged, IntegrationUnavailable, DeliveryUncertain
 
@@ -94,26 +96,20 @@ class Processor:
             begin_sync(db)
             timestamp = now()
             # An interrupted POST cannot safely be replayed. Keep the audit row.
-            db.query(ProcessingJobModel).filter(
-                ProcessingJobModel.status == "sending",
-                ProcessingJobModel.lease_until < timestamp,
-            ).update({
-                "status": "uncertain", "error": "Worker interrupted during task delivery; verify task board",
-                "lease_token": None,
-            })
-            db.query(ProcessingJobModel).filter(
-                ProcessingJobModel.status.in_(["classifying", "preparing"]),
-                ProcessingJobModel.lease_until < timestamp,
-            ).update({"status": "queued", "lease_token": None, "lease_until": None})
-            # Preparation may be retried without repeating approval/classification.
-            db.query(ProcessingJobModel).filter(
-                ProcessingJobModel.status == "queued",
-                ProcessingJobModel.approved_at.is_not(None),
-            ).update({"status": "approved"})
-            job = db.query(ProcessingJobModel).filter(
-                ProcessingJobModel.status.in_(["queued", "approved"]),
-                ProcessingJobModel.available_at <= timestamp,
-            ).order_by(ProcessingJobModel.created_at).first()
+            candidates = []
+            for model in (ProcessingJobModel, ProcessingActionModel):
+                db.query(model).filter(model.status == "sending", model.lease_until < timestamp).update({
+                    "status": "uncertain", "error": "Worker interrupted during delivery; verify destination",
+                    "lease_token": None})
+                db.query(model).filter(model.status.in_(["classifying", "preparing"]),
+                                       model.lease_until < timestamp).update({
+                    "status": "queued", "lease_token": None, "lease_until": None})
+                db.query(model).filter(model.status == "queued", model.approved_at.is_not(None)).update({"status": "approved"})
+                candidate = db.query(model).filter(model.status.in_(["queued", "approved"]),
+                                                    model.available_at <= timestamp).order_by(model.created_at).first()
+                if candidate is not None:
+                    candidates.append(candidate)
+            job = min(candidates, key=lambda row: row.created_at) if candidates else None
             if job is None:
                 db.commit()
                 return None
@@ -137,7 +133,7 @@ class Processor:
     def retry(self, job_id, token, message, *, dispatch=False):
         with self.sessions() as db:
             begin_sync(db)
-            job = db.get(ProcessingJobModel, job_id)
+            job = processing_job(db, job_id)
             if job is not None and job.lease_token == token:
                 job.error = message[:500]
                 job.status = ("approved" if dispatch else "queued") if job.attempts < 5 else "failed"
@@ -156,13 +152,15 @@ class Processor:
         job_id, token, kind, title, content, reference, forced = work
         if kind == "classify":
             try:
-                proposal = validate_proposal(self.classifier(
+                interpreted = validate_interpretation(self.classifier(
                     title, content, reference_time=reference, forced=forced), forced=forced)
-                if self.integrations is not None:
-                    proposal = self.integrations.bind(proposal)
-                elif proposal["kind"] == "grocery_item" or (
-                        proposal["kind"] == "family_task" and proposal.get("details")):
-                    raise IntegrationUnavailable("Named lists require explicitly configured action integrations")
+                proposals = interpreted.get("actions", [interpreted])
+                for index, proposal in enumerate(proposals):
+                    if self.integrations is not None:
+                        proposals[index] = self.integrations.bind(proposal)
+                    elif proposal["kind"] == "grocery_item" or (
+                            proposal["kind"] == "family_task" and proposal.get("details")):
+                        raise IntegrationUnavailable("Named lists require explicitly configured action integrations")
             except (ClassificationError, IntegrationUnavailable) as error:
                 self.retry(job_id, token, str(error))
                 return True
@@ -173,20 +171,49 @@ class Processor:
                     if current_processing_thought(job, db) is None:
                         job.status = "stale"
                     else:
-                        job.proposal = canonical_json(proposal)
-                        job.proposal_hash = hashlib.sha256(job.proposal.encode()).hexdigest()
-                        job.status = {"none": "none", "clarification": "needs_details"}.get(
-                            proposal["kind"], "proposed")
+                        if db.get(ProcessingSourceModel, job.id) is None:
+                            thought = current_processing_thought(job, db)
+                            db.add(ProcessingSourceModel(job_id=job.id, source=canonical_json({
+                                "id": thought.id, "created_at": thought.created_at.replace(tzinfo=timezone.utc).isoformat(),
+                                "title": thought.title, "content": thought.content, "needs_action": thought.needs_action})))
+                        if "actions" in interpreted and proposals:
+                            job.status = "expanded"
+                            enrollment = db.get(AutoApprovalEnrollmentModel, job.id)
+                            for ordinal, proposal in enumerate(proposals):
+                                child = ProcessingActionModel(
+                                    id=str(uuid.uuid5(uuid.UUID(job.id), str(ordinal))), parent_id=job.id,
+                                    ordinal=ordinal, thought_id=job.thought_id, source_revision=job.source_revision,
+                                    proposal=canonical_json(proposal), status=(
+                                        "needs_details" if proposal["kind"] == "clarification" else "proposed"))
+                                child.proposal_hash = hashlib.sha256(child.proposal.encode()).hexdigest()
+                                db.add(child)
+                                db.flush()
+                                if enrollment is not None and not forced:
+                                    db.add(AutoApprovalEnrollmentModel(job_id=child.id, policy_revision=enrollment.policy_revision))
+                                    db.flush()
+                                if child.status == "proposed":
+                                    assess(db, child, self.integrations)
+                                    maybe_auto_approve(child, db)
+                        else:
+                            proposal = proposals[0] if proposals else {
+                                "kind": "none", "title": "", "description": "", "due_at": None,
+                                "reason": "An ordinary thought; no concrete action requested"}
+                            job.proposal = canonical_json(proposal)
+                            job.proposal_hash = hashlib.sha256(job.proposal.encode()).hexdigest()
+                            job.status = {"none": "none", "clarification": "needs_details"}.get(proposal["kind"], "proposed")
+                            if job.status == "proposed":
+                                assess(db, job, self.integrations)
+                                maybe_auto_approve(job, db)
                         job.attempts = 0
-                        job.error = None
-                        maybe_auto_approve(job, db)
+                        if job.status != "held":
+                            job.error = None
                     job.lease_token = None
                     job.lease_until = None
                 db.commit()
             return True
         with self.sessions() as db:
             begin_sync(db)
-            job = db.get(ProcessingJobModel, job_id)
+            job = processing_job(db, job_id)
             if not automatic_approval_current(job, db):
                 db.commit()
                 return True
@@ -202,7 +229,7 @@ class Processor:
         except ApprovalChanged as error:
             with self.sessions() as db:
                 begin_sync(db)
-                job = db.get(ProcessingJobModel, job_id)
+                job = processing_job(db, job_id)
                 if job is not None and job.lease_token == token:
                     job.status, job.error = "stale", str(error)
                     job.lease_token, job.lease_until = None, None
@@ -214,7 +241,7 @@ class Processor:
         # Persist sending before the external call. Recovery never replays this row.
         with self.sessions() as db:
             begin_sync(db)
-            job = db.get(ProcessingJobModel, job_id)
+            job = processing_job(db, job_id)
             if job is None or job.lease_token != token or job.status != "preparing":
                 db.commit()
                 return True
@@ -222,11 +249,14 @@ class Processor:
                 job.status = "stale"
                 db.commit()
                 return True
+            if assess(db, job, self.integrations, credential):
+                db.commit()
+                return True
             job.status = "sending"
             db.commit()
         with self.sessions() as db:
             begin_sync(db)
-            job = db.get(ProcessingJobModel, job_id)
+            job = processing_job(db, job_id)
             if job is None or job.lease_token != token or job.status != "sending":
                 db.commit()
                 return True
