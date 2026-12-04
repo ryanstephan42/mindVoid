@@ -1103,7 +1103,7 @@ def thought_completed(thought: ThoughtModel, db: Session):
             continue
         parent = record.parent_id if isinstance(record, ProcessingActionModel) else record.id
         captured = db.get(ProcessingSourceModel, parent)
-        if captured and datetime.fromisoformat(json.loads(captured.source)["created_at"]).replace(
+        if captured is None or datetime.fromisoformat(json.loads(captured.source)["created_at"]).replace(
                 tzinfo=None) == thought.created_at:
             return False
     jobs = [job for job in processing_records(db) if job.thought_id == thought.id

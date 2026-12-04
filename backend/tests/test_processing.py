@@ -1258,6 +1258,23 @@ def test_two_pending_captures_cannot_both_autoapprove_same_action(auto_flow, mon
     assert actions.calls == ["family_task"] and not processor.run_once()
 
 
+def test_legacy_uncertainty_without_source_snapshot_cannot_enable_cleanup(auto_flow):
+    client, sessions, _, processor, _, _ = auto_flow
+    thought = create(client)
+    processor.run_once()
+    current = proposals(client)[0]
+    client.post(f"/processing/proposals/{current['id']}/approve", json=decision(current)).raise_for_status()
+    processor.run_once()
+    with sessions() as db:
+        db.add(ProcessingJobModel(id=str(uuid.uuid4()), thought_id=thought["id"],
+            source_revision="f" * 64, proposal=json.dumps(TASK), proposal_hash="e" * 64,
+            status="uncertain", error="Legacy write outcome unknown"))
+        db.commit()
+    assert not client.get("/processing/proposals").json()["thought_states"][0]["completed"]
+    assert client.post("/processing/completed/cleanup",
+                       json=cleanup_request(client, [thought["id"]])).status_code == 409
+
+
 def test_additive_schema_preserves_old_jobs_policy_and_legacy_kind_scope(auto_flow, tmp_path):
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import Session
